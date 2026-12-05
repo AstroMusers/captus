@@ -42,12 +42,12 @@ def test_capture_count_likelihood_preserves_zero_rate_limits_after_underflow():
 
 
 def test_equal_mass_hard_binary_rate_matches_published_scaling():
-    mass = 1.0 * u.M_jup
-    density = 1.0e6 / u.pc**3
-    dispersion = 0.3 * u.km / u.s
+    mass = 1.0 * u.M_jup  # [M_jup]
+    density = 1.0e6 / u.pc**3  # [pc^-3]
+    dispersion = 0.3 * u.km / u.s  # [km/s]
     result = compute_binary_planet_formation_rate(mass, density, dispersion)
 
-    expected_hard_axis = const.G * mass / (3.0 * dispersion**2)
+    expected_hard_axis = const.G * mass / (3.0 * dispersion**2)  # [m]
     expected_rate = (
         0.081
         * const.G**5
@@ -55,7 +55,7 @@ def test_equal_mass_hard_binary_rate_matches_published_scaling():
         * density**3
         / dispersion**9
         * np.sqrt(10.0)
-    )
+    )  # [1 / (m^3 s)]
 
     assert result["hard_semimajor_axis"].to(u.au).value == pytest.approx(
         expected_hard_axis.to_value(u.au)
@@ -69,21 +69,21 @@ def test_equal_mass_hard_binary_rate_matches_published_scaling():
 
 
 def test_formation_rate_scalings_and_unit_equivalence():
-    mass = 1.0 * u.M_jup
-    density = 1.0e6 / u.pc**3
-    dispersion = 0.3 * u.km / u.s
+    mass = 1.0 * u.M_jup  # [M_jup]
+    density = 1.0e6 / u.pc**3  # [pc^-3]
+    dispersion = 0.3 * u.km / u.s  # [km/s]
     base = compute_binary_planet_formation_rate(mass, density, dispersion)
-    doubled_density = compute_binary_planet_formation_rate(mass, 2 * density, dispersion)
-    doubled_dispersion = compute_binary_planet_formation_rate(mass, density, 2 * dispersion)
+    doubled_density = compute_binary_planet_formation_rate(mass, 2 * density, dispersion)  # [pc^-3]
+    doubled_dispersion = compute_binary_planet_formation_rate(mass, density, 2 * dispersion)  # [km/s]
     half_axis = compute_binary_planet_formation_rate(
         mass, density, dispersion, maximum_semimajor_axis=base["hard_semimajor_axis"] / 2
-    )
+    )  # [m]
     equivalent_units = compute_binary_planet_formation_rate(
         mass.to(u.kg), density.to(1 / u.m**3), dispersion.to(u.m / u.s)
     )
 
-    rate_unit = 1 / (u.pc**3 * u.yr)
-    base_rate = base["formation_rate_density"].to_value(rate_unit)
+    rate_unit = 1 / (u.pc**3 * u.yr)  # [pc^-3 yr^-1]
+    base_rate = base["formation_rate_density"].to_value(rate_unit)  # [pc^-3 yr^-1]
     assert doubled_density["formation_rate_density"].to_value(rate_unit) == pytest.approx(
         8 * base_rate
     )
@@ -99,9 +99,9 @@ def test_formation_rate_scalings_and_unit_equivalence():
 
 
 def test_formation_rate_rejects_unsupported_inputs():
-    mass = 1.0 * u.M_jup
-    density = 1.0e6 / u.pc**3
-    dispersion = 0.3 * u.km / u.s
+    mass = 1.0 * u.M_jup  # [M_jup]
+    density = 1.0e6 / u.pc**3  # [pc^-3]
+    dispersion = 0.3 * u.km / u.s  # [km/s]
 
     with pytest.raises(ValueError, match="chi1"):
         compute_binary_planet_formation_rate(mass, density, dispersion, chi1=5.0)
@@ -114,6 +114,40 @@ def test_formation_rate_rejects_unsupported_inputs():
         )
     with pytest.raises(ValueError, match="positive scalar"):
         compute_binary_planet_formation_rate(0 * u.M_jup, density, dispersion)
+
+
+@pytest.mark.parametrize('bound', [False, True])
+def test_encounter_kinetic_energy_reuses_weighted_deviations(bound, monkeypatch):
+    from unittest.mock import Mock
+    import captus.three_body_capture.planetary_binary as binary
+    from tdpy.statistics import weighted_squared_deviation_sum
+
+    bodies = tuple(PlanetBody(f'planet_{index}', mass * u.Msun) for index, mass in enumerate([1e-6, 2e-6, 3e-6]))
+    positions = np.array([[-10., 0., 0.], [0., 0., 0.], [10., 0., 0.]]) * u.au  # [au]
+    velocities = np.array([[-1., 0., 0.], [0., 1., 0.], [1., 0., 0.]]) * u.au / u.yr  # [au/yr]
+    if bound:
+        velocities *= 0.
+    encounter = ThreeBodyEncounter(bodies, positions, velocities, 1. * u.yr)
+    original_positions, original_velocities = positions.copy(), velocities.copy()
+    assert binary.weighted_squared_deviation_sum is weighted_squared_deviation_sum
+    shared = Mock(wraps=weighted_squared_deviation_sum)
+    monkeypatch.setattr(binary, 'weighted_squared_deviation_sum', shared)
+    if bound:
+        with pytest.raises(ValueError, match='initially unbound'):
+            binary._validate_three_body_encounter(encounter)
+        shared.assert_not_called()
+    else:
+        masses, actual_positions, actual_velocities = binary._validate_three_body_encounter(encounter)
+        center = np.average(actual_velocities, axis=0, weights=masses)
+        expected = np.sum(masses[:, None] * (actual_velocities - center)**2)
+        shared.assert_called_once()
+        np.testing.assert_array_equal(shared.call_args.args[0], actual_velocities)
+        np.testing.assert_array_equal(shared.call_args.args[1], masses[:, None])
+        np.testing.assert_array_equal(shared.call_args.args[2], center)
+        assert weighted_squared_deviation_sum(*shared.call_args.args) == expected
+        np.testing.assert_array_equal(actual_positions, positions.to_value(u.au))
+    np.testing.assert_array_equal(positions, original_positions)
+    np.testing.assert_array_equal(velocities, original_velocities)
 
 
 def test_unbound_encounter_sampling_is_reproducible_and_rejects_bound_pairs():
@@ -131,24 +165,24 @@ def test_unbound_encounter_sampling_is_reproducible_and_rejects_bound_pairs():
         first.velocities.to_value(u.m / u.s), second.velocities.to_value(u.m / u.s)
     )
     assert first.integration_time == second.integration_time
-    positions = first.positions.to_value(u.m)
-    velocities = first.velocities.to_value(u.m / u.s)
-    mass = (1 * u.M_jup).to_value(u.kg)
+    positions = first.positions.to_value(u.m)  # [m]
+    velocities = first.velocities.to_value(u.m / u.s)  # [m/s]
+    mass = (1 * u.M_jup).to_value(u.kg)  # [kg]
     for first_index in range(3):
         for second_index in range(first_index + 1, 3):
-            separation = np.linalg.norm(positions[second_index] - positions[first_index])
-            relative_speed = np.linalg.norm(velocities[second_index] - velocities[first_index])
+            separation = np.linalg.norm(positions[second_index] - positions[first_index])  # [m]
+            relative_speed = np.linalg.norm(velocities[second_index] - velocities[first_index])  # [m/s]
             specific_energy = (
                 0.5 * relative_speed**2
                 - const.G.value * 2 * mass / separation
-            )
+            )  # [m^2/s^2]
             assert specific_energy >= 0.0
 
 
 def test_capture_classifier_requires_a_bound_pair_and_escaping_single():
     simulation = rebound.Simulation()
     simulation.units = ("AU", "yr", "Msun")
-    binary_speed = np.sqrt(simulation.G * 2.0)
+    binary_speed = np.sqrt(simulation.G * 2.0)  # [au/yr]
     simulation.add(m=1.0, x=-0.5, vy=-binary_speed / 2.0)
     simulation.add(m=1.0, x=0.5, vy=binary_speed / 2.0)
     simulation.add(m=0.1, x=100.0, vx=5.0)
@@ -214,6 +248,7 @@ def test_rate_normalization_inference_delegates_to_pcat(monkeypatch):
     fake_pcat = ModuleType("pcat")
     fake_pcat.__path__ = []
     fake_fixed = ModuleType("pcat.fixed")
+    fake_diagnostics = ModuleType("pcat.diagnostics")
     fake_likelihood = ModuleType("pcat.likelihood")
     calls = {}
 
@@ -225,12 +260,31 @@ def test_rate_normalization_inference_delegates_to_pcat(monkeypatch):
         calls["args"] = args
         calls["kwargs"] = kwargs
         calls["log_likelihood_value"] = args[1](np.array([1.0]), args[0])
-        return np.array([[[0.8], [1.0]], [[1.2], [1.4]]]), np.zeros((2, 2))
+        state = type(
+            "SamplerState",
+            (),
+            {
+                "gmrbparagenrscalbase": np.ones((2, 1)),
+                "timeatcrpara": np.ones((1, 1)),
+                "numbproc": 2,
+                "numbsamp": 2,
+            },
+        )()
+        return np.array([[[0.8], [1.0]], [[1.2], [1.4]]]), np.zeros((2, 2)), state
+
+    def posterior_convergence(state):
+        return {
+            "converged": True,
+            "max_rhat": 1.0,
+            "min_effective_sample_size": 4.0,
+        }
 
     fake_likelihood.poisson_log_likelihood = poisson_log_likelihood
     fake_fixed.sample_fixed_chains = sample_fixed_chains
+    fake_diagnostics.posterior_convergence = posterior_convergence
     monkeypatch.setitem(sys.modules, "pcat", fake_pcat)
     monkeypatch.setitem(sys.modules, "pcat.fixed", fake_fixed)
+    monkeypatch.setitem(sys.modules, "pcat.diagnostics", fake_diagnostics)
     monkeypatch.setitem(sys.modules, "pcat.likelihood", fake_likelihood)
 
     result = infer_binary_planet_rate_normalization_pcat(
@@ -238,6 +292,9 @@ def test_rate_normalization_inference_delegates_to_pcat(monkeypatch):
         3 * u.pc**3,
         4 * u.yr,
         observed_count=5,
+        survival_fraction=0.5,
+        detection_efficiency=0.25,
+        background_expected_count=2.0,
         chain_count=2,
         sample_count=2,
         burn_count=1,
@@ -247,10 +304,41 @@ def test_rate_normalization_inference_delegates_to_pcat(monkeypatch):
     assert result["base_expected_count"] == pytest.approx(24.0)
     assert result["normalization_samples"].shape == (2, 2)
     assert result["expected_formation_count_samples"][0, 0] == pytest.approx(19.2)
+    assert result["expected_detected_survivors_count_samples"][0, 0] == pytest.approx(2.4)
+    assert result["expected_observed_count_samples"][0, 0] == pytest.approx(4.4)
+    assert result["convergence"]["converged"] is True
     assert calls["args"][0]["observed_count"] == 5
     assert calls["args"][1] is not None
     assert calls["kwargs"]["boolcheckconv"] is False
-    assert calls["likelihood_args"] == pytest.approx((5, 24.0, True))
+    assert calls["kwargs"]["return_state"] is True
+    assert calls["likelihood_args"] == pytest.approx((5, 5.0, True))
     assert calls["log_likelihood_value"] == pytest.approx(
-        5 * np.log(24.0) - 24.0 - math.lgamma(6)
+        5 * np.log(5.0) - 5.0 - math.lgamma(6)
     )
+
+
+@pytest.mark.parametrize(
+    ("keyword", "value"),
+    [
+        ("survival_fraction", -0.1),
+        ("survival_fraction", 1.1),
+        ("detection_efficiency", np.nan),
+        ("detection_efficiency", 0.0),
+        ("background_expected_count", -1.0),
+        ("background_expected_count", np.inf),
+    ],
+)
+def test_rate_normalization_inference_rejects_invalid_selection_inputs(keyword, value):
+    arguments = {
+        "formation_rate_density": 2 / (u.pc**3 * u.yr),
+        "cluster_volume": 3 * u.pc**3,
+        "exposure_time": 4 * u.yr,
+        "observed_count": 5,
+        "chain_count": 2,
+        "sample_count": 2,
+        "burn_count": 1,
+    }
+    arguments[keyword] = value
+
+    with pytest.raises(ValueError):
+        infer_binary_planet_rate_normalization_pcat(**arguments)

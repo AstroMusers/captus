@@ -190,10 +190,205 @@ def test_pbh_tools_loader_reads_configured_checkout(tmp_path, monkeypatch, capsy
         calc._load_pbhbounds_tools(tmp_path)
 
 
+@pytest.mark.parametrize('method', ['integral', 'shell'])
+def test_radial_aggregation_saves_original_pickle_format(tmp_path, monkeypatch, capsys, method):
+    import pickle
+    from unittest.mock import Mock
+    import captus.utils.misc as misc
+    from tdpy.serialization import write_pickle
+
+    class RadialAnalysis:
+        def set_bootstrap(self, enabled):
+            assert enabled is False
+
+        def update_results_dictionary(self, radius):
+            self.results_dictionary = {'total_pbh_neq_n': {
+                'Neq_pbh_f_full': radius, 'Neq_pbh_f_bound': radius / 2,
+                'number_density_in_range_kpc3': radius + 1,
+            }}
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('TDPY_VERBOSITY', '1')
+    monkeypatch.setattr(calc, 'star_number_at_r', lambda radius, width, M_star, fraction=1.: radius * width * fraction)
+    assert misc.write_pickle is write_pickle
+    shared = Mock(wraps=write_pickle)
+    monkeypatch.setattr(misc, 'write_pickle', shared)
+    output = tmp_path / 'integrated_neq_results.pkl'
+    output.write_bytes(b'previous')
+    if method == 'integral':
+        actual = misc.get_integrated_Neq_and_params([RadialAnalysis()], np.array([1., 2.]),
+                                                     np.array([1., 1.]), save=True)
+    else:
+        actual = misc.get_shell_sum_Neq_and_params([RadialAnalysis()], np.array([1., 2., 3.]), save=True)
+
+    assert capsys.readouterr().out == 'Writing to integrated_neq_results.pkl...\n'
+    shared.assert_called_once()
+    assert shared.call_args.args[0] == 'integrated_neq_results.pkl'
+    assert shared.call_args.args[1]['all_results'] is actual[0]
+    assert shared.call_args.args[1]['integrated_results'] is actual[1]
+    assert output.read_bytes() == pickle.dumps({'all_results': actual[0], 'integrated_results': actual[1]})
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+@pytest.mark.parametrize('include_stars', [False, True])
+def test_radial_neq_reduction_preserves_order_values_and_types(dtype, include_stars):
+    from unittest.mock import Mock
+    from captus.utils.misc import _integrate_radial_neq
+
+    radii = np.array([1., 2., 4.], dtype=dtype)  # [kpc]
+    fields = (('N_eq_full_stars', 'N_eq_full_stars_integrated'),
+              ('N_eq_pbh_bound_stars', 'Neq_pbh_bound_stars_integrated'),
+              ('N_eq_full_alike', 'N_eq_full_alike_integrated'),
+              ('N_eq_pbh_bound_alike', 'Neq_pbh_bound_alike_integrated'))
+    all_results = {radius: {'N_stars_at_r': dtype(radius * 10),
+                            **{field: np.array([radius * (index + 1), radius * (index + 2)], dtype=dtype)
+                               for index, (field, _) in enumerate(fields)}} for radius in radii}
+    reducer = Mock(side_effect=np.sum)
+
+    actual = _integrate_radial_neq(all_results, radii, 2, reducer, include_stars=include_stars)
+
+    assert reducer.call_count == 8
+    for analysis_index in range(2):
+        for field_index, (field, output) in enumerate(fields):
+            values = np.array([all_results[radius][field][analysis_index] for radius in radii])
+            result = actual[analysis_index][output]
+            expected = np.sum(values)
+            np.testing.assert_equal(result, expected)
+            assert type(result) is type(expected)
+            np.testing.assert_array_equal(reducer.call_args_list[analysis_index * 4 + field_index].args[0], values)
+        if include_stars:
+            assert actual[analysis_index]['N_stars_total_integrated'] == np.sum(
+                np.array([all_results[radius]['N_stars_at_r'] for radius in radii]))
+        else:
+            assert 'N_stars_total_integrated' not in actual[analysis_index]
+    assert _integrate_radial_neq(all_results, radii, 0, reducer, include_stars=include_stars) == {}
+
+
+@pytest.mark.parametrize('include_density', [False, True])
+def test_radial_neq_values_preserve_order_identity_and_optional_density(include_density):
+    from types import SimpleNamespace
+    from captus.utils.misc import _radial_neq_values
+
+    full = [np.array([1., 2.]), np.array([3., 4.])]
+    bound = [np.array([.1, .2]), np.array([.3, .4])]
+    density = [np.array([5., 6.]), np.array([7., 8.])]
+    analyses = [SimpleNamespace(results_dictionary={'total_pbh_neq_n': {
+        'Neq_pbh_f_full': full[index], 'Neq_pbh_f_bound': bound[index],
+        **({'number_density_in_range_kpc3': density[index]} if include_density else {}),
+    }}) for index in range(2)]
+    actual_full, actual_bound, actual_density = _radial_neq_values(analyses, include_density=include_density)
+    assert all(value is original for value, original in zip(actual_full, full))
+    assert all(value is original for value, original in zip(actual_bound, bound))
+    if include_density:
+        assert all(value is original for value, original in zip(actual_density, density))
+    else:
+        assert actual_density == []
+        with pytest.raises(KeyError, match='number_density_in_range_kpc3'):
+            _radial_neq_values(analyses, include_density=True)
+    assert _radial_neq_values([], include_density=include_density) == ([], [], [])
+
+
+@pytest.mark.parametrize('paired', [False, True])
+@pytest.mark.parametrize('disable_bootstrap', [False, True])
+def test_analysis_radius_updates_preserve_merge_and_bootstrap_behavior(paired, disable_bootstrap):
+    from unittest.mock import Mock, call
+    from captus.utils.misc import _update_analyses_at_radius
+
+    first, second, other = Mock(), Mock(), Mock()
+    combined_first, combined_second = Mock(), Mock()
+    first.merged_copy_for_error_analysis.return_value = combined_first
+    second.merged_copy_for_error_analysis.return_value = combined_second
+    supplied = ([first, second], [other, other]) if paired else [first, second]
+    result = _update_analyses_at_radius(supplied, 3.5, disable_bootstrap=disable_bootstrap)
+    expected = [combined_first, combined_second] if paired else [first, second]
+    assert result == expected and result is not supplied
+    for item in expected:
+        expected_calls = ([call.set_bootstrap(False)] if disable_bootstrap and not paired else [])
+        expected_calls.append(call.update_results_dictionary(3.5))
+        assert item.mock_calls == expected_calls
+    if paired:
+        first.merged_copy_for_error_analysis.assert_called_once_with(other)
+        second.merged_copy_for_error_analysis.assert_called_once_with(other)
+        first.update_results_dictionary.assert_not_called()
+        second.update_results_dictionary.assert_not_called()
+
+
+@pytest.mark.parametrize('paired', [False, True])
+def test_integrated_neq_reuses_radius_updates_without_disabling_bootstrap(monkeypatch, paired):
+    from unittest.mock import Mock
+    import captus.utils.misc as misc
+
+    class RadialAnalysis:
+        def __init__(self, amplitude):
+            self.amplitude = amplitude
+            self.results_dictionary = {'original': amplitude}
+
+        def merged_copy_for_error_analysis(self, other):
+            return RadialAnalysis(self.amplitude + other.amplitude)
+
+        def set_bootstrap(self, enabled):
+            pytest.fail('Integral path must not alter bootstrap settings')
+
+        def update_results_dictionary(self, radius):
+            self.results_dictionary = {'total_pbh_neq_n': {
+                'Neq_pbh_f_full': self.amplitude * radius,
+                'Neq_pbh_f_bound': 0.5 * self.amplitude * radius,
+            }}
+
+    left = [RadialAnalysis(1.), RadialAnalysis(2.)]
+    right = [RadialAnalysis(3.), RadialAnalysis(5.)]
+    analysis = (left, right) if paired else [RadialAnalysis(4.), RadialAnalysis(7.)]
+    radii = np.array([1., 2., 4.])  # [kpc]
+    widths = np.array([0.5, 1., 2.])  # [kpc]
+    monkeypatch.setattr(calc, 'star_number_at_r',
+                        lambda radius, width, M_star, fraction=1.: 10. * radius * width * fraction / M_star)
+    shared = Mock(wraps=misc._update_analyses_at_radius)
+    monkeypatch.setattr(misc, '_update_analyses_at_radius', shared)
+    collect = Mock(wraps=misc._radial_neq_values)
+    monkeypatch.setattr(misc, '_radial_neq_values', collect)
+    aggregate = Mock(wraps=misc._integrate_radial_neq)
+    monkeypatch.setattr(misc, '_integrate_radial_neq', aggregate)
+
+    all_results, integrated = misc.get_integrated_Neq_and_params(analysis, radii, widths, M_star=2., fraction=.25)
+
+    assert shared.call_count == len(radii)
+    aggregate.assert_called_once()
+    assert aggregate.call_args.args[0] is all_results
+    assert aggregate.call_args.args[1] is radii and aggregate.call_args.args[2] == 2
+    assert not aggregate.call_args.kwargs
+    assert collect.call_count == len(radii)
+    assert all(not call.kwargs for call in collect.call_args_list)
+    assert all(call.args[0] is analysis and not call.kwargs for call in shared.call_args_list)
+    for radius, call in zip(radii, shared.call_args_list):
+        assert call.args[1] == radius
+    for index, amplitude in enumerate((4., 7.)):
+        full = amplitude * radii * 10. * radii / 2.
+        expected = calc.integrate_gauss_legendre(radii, full)
+        assert integrated[index]['N_eq_full_stars_integrated'] == expected
+        assert integrated[index]['Neq_pbh_bound_stars_integrated'] == expected * 0.5
+        assert integrated[index]['N_eq_full_alike_integrated'] == expected * 0.25
+        for radius, expected_value in zip(radii, full):
+            assert all_results[radius]['N_eq_full_stars'][index] == expected_value
+    if paired:
+        assert all(item.results_dictionary == {'original': item.amplitude} for item in left + right)
+
+
 @pytest.mark.parametrize('paired', [False, True])
 @pytest.mark.parametrize('number_shells', [1, 3])
-def test_shell_sum_uses_fresh_merged_analyses_at_each_radius(monkeypatch, paired, number_shells):
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_shell_sum_uses_fresh_merged_analyses_at_each_radius(monkeypatch, paired, number_shells, dtype):
+    from unittest.mock import Mock
+    import captus.utils.misc as misc
     from captus.utils.misc import get_shell_sum_Neq_and_params
+    from tdpy.numerics import bin_centers_from_edges
+
+    assert misc.bin_centers_from_edges is bin_centers_from_edges
+    shared = Mock(wraps=bin_centers_from_edges)
+    monkeypatch.setattr(misc, 'bin_centers_from_edges', shared)
+    collect = Mock(wraps=misc._radial_neq_values)
+    monkeypatch.setattr(misc, '_radial_neq_values', collect)
+    aggregate = Mock(wraps=misc._integrate_radial_neq)
+    monkeypatch.setattr(misc, '_integrate_radial_neq', aggregate)
 
     class ShellAnalysis:
         def __init__(self, amplitude):
@@ -221,7 +416,7 @@ def test_shell_sum_uses_fresh_merged_analyses_at_each_radius(monkeypatch, paired
     right = [ShellAnalysis(3.0), ShellAnalysis(5.0)]
     amplitudes = np.array([4.0, 7.0])
     analysis = (left, right) if paired else [ShellAnalysis(value) for value in amplitudes]
-    edges = np.array([1.0, 2.0, 4.0, 7.0])[:number_shells + 1]  # [kpc]
+    edges = np.array([1.0, 2.0, 4.0, 7.0], dtype=dtype)[:number_shells + 1]  # [kpc]
     original_edges = edges.copy()
     centers = 0.5 * (edges[:-1] + edges[1:])  # [kpc]
     widths = np.diff(edges)  # [kpc]
@@ -231,11 +426,20 @@ def test_shell_sum_uses_fresh_merged_analyses_at_each_radius(monkeypatch, paired
     all_results, integrated = get_shell_sum_Neq_and_params(
         analysis, edges, M_star=mass, fraction=fraction,
     )
+    shared.assert_called_once()
+    aggregate.assert_called_once()
+    assert aggregate.call_args.args[0] is all_results
+    np.testing.assert_array_equal(aggregate.call_args.args[1], centers)
+    assert aggregate.call_args.args[2] == 2 and aggregate.call_args.args[3] is np.sum
+    assert aggregate.call_args.kwargs == {'include_stars': True}
+    assert collect.call_count == number_shells
+    assert all(call.kwargs == {'include_density': True} for call in collect.call_args_list)
+    np.testing.assert_array_equal(shared.call_args.args[0], edges)
 
     star_counts = 10.0 * centers * widths / mass
     assert set(all_results) == set(centers)
     assert set(integrated) == {0, 1}
-    for radius, count in zip(centers, star_counts):
+    for radius, count in zip(centers, star_counts):  # [kpc] radius, count dimensionless
         shell = all_results[radius]
         np.testing.assert_array_equal(shell['N_eq_full'], amplitudes * radius)
         np.testing.assert_array_equal(shell['N_eq_pbh_bound'], 0.5 * amplitudes * radius)
@@ -252,3 +456,23 @@ def test_shell_sum_uses_fresh_merged_analyses_at_each_radius(monkeypatch, paired
         for original in left + right:
             assert original.results_dictionary == {'original': original.amplitude}
     np.testing.assert_array_equal(edges, original_edges)
+
+
+def test_shell_midpoints_use_tdpy():
+    import subprocess
+    import sys
+
+    code = '''
+import numpy as np
+import tdpy.numerics
+import tdpy.util
+assert callable(tdpy.numerics.bin_centers_from_edges)
+from captus.utils.misc import bin_centers_from_edges
+edges = np.array([1., 2., 4., 7.], dtype=np.float32)
+expected = 0.5 * (edges[:-1] + edges[1:])
+actual = bin_centers_from_edges(edges)
+np.testing.assert_array_equal(actual, expected)
+assert actual.dtype == expected.dtype
+'''
+    result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

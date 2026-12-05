@@ -1,17 +1,13 @@
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.ticker import FuncFormatter
-from itertools import groupby
-from operator import itemgetter
 import os
 from collections.abc import Iterable
 import captus.utils.plotting_utils as plu
+from captus.utils.misc import bin_centers_from_edges
 from matplotlib.colors import LinearSegmentedColormap, Normalize
 from matplotlib.cm import ScalarMappable
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
-import matplotlib.ticker as mt
-from astropy import units as u
 from astropy import constants as const
 from scipy.stats import gaussian_kde
 import pandas as pd
@@ -21,8 +17,33 @@ from functools import wraps
 from inspect import Parameter, signature
 from matplotlib.figure import Figure
 from tdpy.plotting import apply_plot_theme, plot_background_colors, plot_style
+from tdpy.statistics import finite_pair_mask, finite_values_mask, normalize_by_sum
+from tdpy.stellar import kilograms_to_solar_masses
 from tdpy.verbosity import print
-from tdpy.verbosity import print
+
+
+def _survivor_percentage(lifetimes, time):
+    return (np.sum(lifetimes > time) / len(lifetimes)) * 100
+
+
+def _within_percentage(x_mask, y_mask):
+    return np.sum([x_mask & y_mask]) / len(x_mask) * 100
+
+
+def _finite_positive_pair(first, second):
+    return finite_pair_mask(first, second) & (second > 0)
+
+
+def _flatten_metric_values(metric, unit_factor):
+    if isinstance(metric, (list, tuple)):
+        if len(metric) > 2:
+            metric = metric[1:-1]
+        if len(metric) == 0:
+            return []
+        return [float(value * unit_factor) for value in metric if np.size(value) > 0]
+    if isinstance(metric, np.ndarray) and metric.ndim > 0:
+        return (metric.flatten() * unit_factor).tolist()
+    return [float(metric * unit_factor)]
 
 
 def _themed_plot(method):
@@ -96,6 +117,69 @@ class Plots:
             self.analysis_list.append(analysis)
         self.analysis_dicts = self._get_analysis_dictionaries()
 
+    def _select_analysis_dicts(self, analysis_key, *, include_names=False):
+        if analysis_key == 'All':
+            analysis_list = list(self.analysis_dicts.values())
+            if include_names:
+                analysis_names = list(self.analysis_dicts.keys())
+        elif isinstance(analysis_key, list):
+            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+            if include_names:
+                analysis_names = [name for name in analysis_key if name in self.analysis_dicts]
+        elif include_names:
+            return None
+        if include_names:
+            return analysis_list, analysis_names
+        return analysis_list
+
+    def _analysis_parameters(self, analysis_list, analysis_zkey, normalize, *,
+                                      analysis_zlabel=None, convert_solar=False, by_velocity=True):
+        zkey_values = []
+        norm_const_list = []
+        for analysis in analysis_list:
+            if by_velocity:
+                vkey = list(analysis.keys())[0]
+                zkey = self._get_metric_from_sources(analysis, vkey, analysis_zkey)
+            else:
+                zkey = self._get_metric_from_sources(analysis, v_key=None, metric_name=analysis_zkey)
+            if convert_solar:
+                zkey = kilograms_to_solar_masses(zkey) if r'M$_{\odot}$' in analysis_zlabel else zkey
+            zkey_values.append(zkey)
+            if normalize:
+                if by_velocity:
+                    normalization_const = self._get_metric_from_sources(analysis, vkey, normalize)
+                else:
+                    normalization_const = self._get_metric_from_sources(analysis, v_key=None, metric_name=normalize)
+                norm_const_list.append(normalization_const)
+            else:
+                norm_const_list.append(1.0)
+        return zkey_values, norm_const_list
+
+    def _analysis_sampling_parameters(self, analysis_list, analysis_zkey, normalize, *,
+                                      annotate_bins=False, normalize_annotation=False):
+        zkey_values = []
+        norm_const_list = []
+        annotate_norm_list = []
+        for analysis in analysis_list:
+            vkey = list(analysis.keys())[0]
+            zkey_values.append(self._get_metric_from_sources(analysis, vkey, analysis_zkey))
+            for velocity in analysis.keys():
+                if 'V' in velocity:
+                    if normalize:
+                        norm_const_list.append(self._get_metric_from_sources(analysis, velocity, normalize))
+                    if annotate_bins and normalize_annotation:
+                        annotate_norm_list.append(self._get_metric_from_sources(analysis, velocity, normalize_annotation))
+        return zkey_values, norm_const_list, annotate_norm_list
+
+    def _sorted_analysis_values(self, analysis_list, analysis_zkey):
+        zkey_values = []
+        for analysis in analysis_list:
+            zkey_values.append(self._get_metric_from_sources(analysis, None, analysis_zkey))
+        sorted_indices = np.argsort(zkey_values)
+        sorted_values = [zkey_values[index] for index in sorted_indices]
+        sorted_analyses = [analysis_list[index] for index in sorted_indices]
+        return sorted_indices, sorted_values, sorted_analyses
+
     def list_analyses(self):
         """Return current analysis objects."""
         return [a.name for a in self.analysis_list]
@@ -143,13 +227,13 @@ class Plots:
         plt.show()
 
     @_themed_plot
-    def plot_metric_wrt_v(self, metric_list, metric_ylabel, analysis_name, metric_masks=None, metric_labels=None, fig_size=None, save=True):
+    def plot_metric_wrt_v(self, metric_list, metric_ylabel, analysis_name, metric_labels=None, fig_size=None, save=True):
         """
         Expect each analysis to expose:
           - analysis.v_vals_kms: 1D array of v∞ [km/s]
           - analysis.metrics[metric_name]: 1D array aligned with v_vals_kms
         """
-        fig, ax = self._figure(figsize=(3.5, 2.5))
+        fig, ax = self._figure(figsize=fig_size or (3.5, 2.5))
         cmap = plt.get_cmap('plasma', len(metric_list) + 1)
         analysis_dict = self.analysis_dicts.get(analysis_name, None)
         
@@ -168,8 +252,7 @@ class Plots:
                 mc = entry.get('mc')
                 if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                     continue
-                v_inf = mc['v_inf']
-
+                v_inf = mc['v_inf']  # [m/s]
                 metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
 
                 if metric is None:
@@ -301,14 +384,14 @@ class Plots:
             plt.close(static_figure)
 
     @_themed_plot
-    def plot_metric_wrt_v_twinaxis(self, metric_lists, metric_ylabels, analysis_name, metric_masks=None, metric_labels=None, fig_size=None, save=True):
+    def plot_metric_wrt_v_twinaxis(self, metric_lists, metric_ylabels, analysis_name, metric_labels=None, fig_size=None, save=True):
         """
         Plot two metrics on twin y-axes against v∞.
         Expect each analysis to expose:
           - analysis.v_vals_kms: 1D array of v∞ [km/s]
           - analysis.metrics[metric_name]: 1D array aligned with v_vals_kms
         """
-        fig, ax1 = self._figure(figsize=(3.5, 2.5))
+        fig, ax1 = self._figure(figsize=fig_size or (3.5, 2.5))
         ax2 = ax1.twinx()
         cmap = plt.get_cmap('plasma', len(metric_lists[0]) + 1)
         analysis_dict = self.analysis_dicts.get(analysis_name, None)
@@ -328,8 +411,7 @@ class Plots:
                     rb = analysis_dict[v]['rebound']
                     mc = analysis_dict[v]['mc']
                     oc = analysis_dict[v]['occurrences']
-                    v_inf = mc['v_inf']
-                    
+                    v_inf = mc['v_inf']  # [m/s]
                     try:
                         metric = rb[metric_name] if metric_name in rb else (mc[metric_name] if metric_name in mc else oc[metric_name])
                     except Exception as e:
@@ -352,9 +434,6 @@ class Plots:
                 if i == 0:
                     if metric_labels:
                         metric_label = metric_labels[i][metric_list.index(metric_name)]
-                        key0 = plu.latex_label_key(metric_ylabels[0])  # -> "capture"
-                        key1 = plu.latex_label_key(metric_ylabels[1])  # -> "termination"
-                        metricsname = f"{key0}_{key1}"
                     if isinstance(metric, (list, np.ndarray)):
                         figname = f"{analysis_name}_mean_{metric_name}_vs_v.png"
                     else:
@@ -384,7 +463,7 @@ class Plots:
           - analysis.v_vals_kms: 1D array of v∞ [km/s]
           - analysis.metrics[metric_name]: 1D array aligned with v_vals_kms
         """
-        fig, ax = self._figure(figsize=(7, 2.5))
+        fig, ax = self._figure(figsize=fig_size or (7, 2.5))
         cmap = plt.get_cmap('plasma', 7)
         analysis_dict = self.analysis_dicts.get(analysis_name, None)
         analysis = self.get_analysis(analysis_name)
@@ -405,8 +484,7 @@ class Plots:
                 mc = entry.get('mc')
                 if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                     continue
-                v_inf = mc['v_inf']
-
+                v_inf = mc['v_inf']  # [m/s]
                 metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
 
                 if metric_masks is not None:
@@ -450,6 +528,8 @@ class Plots:
                 showextrema=True,
                 widths=30
             )
+            if metric_labels and i < len(metric_labels):
+                vp['bodies'][0].set_label(metric_labels[i])
             # optional styling
             for body in vp['bodies']:
                 body.set_zorder(0)
@@ -486,7 +566,7 @@ class Plots:
           - analysis.v_vals_kms: 1D array of v∞ [km/s]
           - analysis.metrics[metric_name]: 1D array aligned with v_vals_kms
         """
-        fig, ax1 = self._figure(figsize=(7, 2.5))
+        fig, ax1 = self._figure(figsize=fig_size or (7, 2.5))
         ax2 = ax1.twinx()
         cmap = plt.get_cmap('plasma', 15)
         analysis_dict = self.analysis_dicts.get(analysis_name, None)
@@ -509,8 +589,7 @@ class Plots:
                     mc = entry.get('mc')
                     if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                         continue
-                    v_inf = mc['v_inf']
-                    
+                    v_inf = mc['v_inf']  # [m/s]
                     metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
                     if metric_masks is not None:
                         metric_mask = metric_masks[i][metric_list.index(metric_name)] if metric_list.index(metric_name) < len(metric_masks[i]) else None
@@ -560,6 +639,11 @@ class Plots:
                     widths=30,
                     side=side
                 )
+                if metric_labels and i < len(metric_labels):
+                    labels = metric_labels[i]
+                    metric_index = metric_list.index(metric_name)
+                    if metric_index < len(labels):
+                        vp['bodies'][0].set_label(labels[metric_index])
                 # optional styling
                 for body in vp['bodies']:
                     body.set_zorder(0)
@@ -597,6 +681,7 @@ class Plots:
         ax1.set_ylabel(metric_ylabels[0])
         ax2.set_ylabel(metric_ylabels[1])
         ax1.legend(frameon=False, loc='upper left', ncol=2)
+        ax2.legend(frameon=False, loc='upper right', ncol=2)
         ax1.set_yscale('log')
         ax2.set_yscale('log')
         # ax2.legend(frameon=False, loc='upper right')
@@ -611,28 +696,23 @@ class Plots:
     
 
     @_themed_plot
-    def multiple_analysis_metric_wrt_v_twinaxis(self, metric_lists, metric_ylabels, metric_labels=None, ticks=[None, None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'log', 'log'], v_key='All', global_ylim=True, normalize=False, unit_change=[1, 1, 1], match_colors=True, fig_size=None, save=True):
+    def multiple_analysis_metric_wrt_v_twinaxis(self, metric_lists, metric_ylabels, metric_labels=None, ticks=[None, None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'log', 'log'], global_ylim=True, normalize=False, unit_change=[1, 1, 1], fig_size=None, save=True):
         """
         Plot histogram for multiple analyses.
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        return self._multiple_analysis_metric_wrt_v_twinaxis_impl(
+            metric_lists, metric_ylabels, metric_labels, ticks, analysis_key, analysis_zkey,
+            analysis_zlabel, scale, global_ylim, normalize, unit_change, fig_size, save,
+        )
 
-        zkey_values = []
-        norm_const_list = []
+    def _multiple_analysis_metric_wrt_v_twinaxis_impl(self, metric_lists, metric_ylabels, metric_labels=None, ticks=[None, None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'log', 'log'], global_ylim=True, normalize=False, unit_change=[1, 1, 1], fig_size=None, save=True):
+        """
+        Plot histogram for multiple analyses.
+        """
+        analysis_list = self._select_analysis_dicts(analysis_key)
 
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, vkey, analysis_zkey)
-            zkey = zkey / const.M_sun.value if r'M$_{\odot}$' in analysis_zlabel else zkey
-            zkey_values.append(zkey)
-            if normalize:
-                normalization_const = self._get_metric_from_sources(a, vkey, normalize)
-                norm_const_list.append(normalization_const)
-            else:
-                norm_const_list.append(1.0)
+        zkey_values, norm_const_list = self._analysis_parameters(
+            analysis_list, analysis_zkey, normalize, analysis_zlabel=analysis_zlabel, convert_solar=True)
         
 
         mC_min, mC_max = min(zkey_values), max(zkey_values)
@@ -673,7 +753,7 @@ class Plots:
                     mc = entry.get('mc')
                     if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                         continue
-                    v_inf = mc['v_inf'] * unit_change[0]
+                    v_inf = mc['v_inf'] * unit_change[0]  # [caller-selected velocity unit]
                     metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
                     
                     if metric is None:
@@ -758,7 +838,7 @@ class Plots:
                     mc = entry.get('mc')
                     if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                         continue
-                    v_inf = mc['v_inf'] * unit_change[0]
+                    v_inf = mc['v_inf'] * unit_change[0]  # [caller-selected velocity unit]
                     
                     metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
                     metric = metric * unit_change[1]
@@ -804,7 +884,7 @@ class Plots:
                     mc = entry.get('mc')
                     if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                         continue
-                    v_inf = mc['v_inf'] * unit_change[0]
+                    v_inf = mc['v_inf'] * unit_change[0]  # [caller-selected velocity unit]
                     
                     metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
                     metric = metric * unit_change[2]
@@ -869,7 +949,7 @@ class Plots:
                     ncol=1, loc='lower left')
     
         
-        cbar = fig.colorbar(
+        fig.colorbar(
             sm, 
             ax=axs, 
             label=r'M$_{PBH}$ [M$_\odot$]',
@@ -1144,7 +1224,7 @@ class Plots:
     #         out = os.path.join(self.plots_dir, figname)
     #         fig.savefig(out, dpi=300, bbox_inches='tight')
     @_themed_plot
-    def multiple_analysis_metric_wrt_x(self, metric_list, metric_ylabel, metric_xname='mC', metric_x_label=None, metric_labels=None, ticks=[None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'log'], v_key='All', global_ylim=True, normalize=False, unit_change=[1, 1], match_colors=True, fig_size=None, save=True, save_as=None):
+    def multiple_analysis_metric_wrt_x(self, metric_list, metric_ylabel, metric_xname='mC', metric_x_label=None, metric_labels=None, ticks=[None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'log'], global_ylim=True, normalize=False, unit_change=[1, 1], fig_size=None, save=True, save_as=None):
         """
         Plot one or more metrics on a single y-axis against a custom x-axis metric.
         
@@ -1165,23 +1245,11 @@ class Plots:
         unit_change : list
             [x_unit, y_metric_unit]
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
 
-        zkey_values = []
-        norm_const_list = []
-
-        for a in analysis_list:
-            zkey = self._get_metric_from_sources(a, v_key=None, metric_name=analysis_zkey)
-            zkey = zkey / const.M_sun.value if r'M$_{\odot}$' in analysis_zlabel else zkey
-            zkey_values.append(zkey)
-            if normalize:
-                normalization_const = self._get_metric_from_sources(a, v_key=None, metric_name=normalize)
-                norm_const_list.append(normalization_const)
-            else:
-                norm_const_list.append(1.0)
+        zkey_values, norm_const_list = self._analysis_parameters(
+            analysis_list, analysis_zkey, normalize, analysis_zlabel=analysis_zlabel,
+            convert_solar=True, by_velocity=False)
         
         # Sort by colorbar key
         sorted_indices = np.argsort(zkey_values)
@@ -1189,7 +1257,6 @@ class Plots:
         sorted_analyses = [analysis_list[i] for i in sorted_indices]
         sorted_norm_const = [norm_const_list[i] for i in sorted_indices]
 
-        mC_min, mC_max = sorted_mC.min(), sorted_mC.max()
         n_analyses = len(sorted_analyses)
         cmap_full = plt.get_cmap('plasma')
         color_indices = np.linspace(0, 1, n_analyses)
@@ -1263,7 +1330,6 @@ class Plots:
         
         # ✅ STEP 2: Plot with global limits
         for i, analysis_dict in enumerate(sorted_analyses):
-            mC = sorted_mC[i]
             normalization_const = sorted_norm_const[i]
             color = colors[i]
             x_val = data_dict[i]['x']
@@ -1322,7 +1388,7 @@ class Plots:
             ax.legend(handles, labels, frameon=False, fontsize=10, 
                     ncol=1, loc='best')
 
-        cbar = fig.colorbar(
+        fig.colorbar(
             sm, 
             ax=ax, 
             label=r'M$_{PBH}$ [M$_\odot$]',
@@ -1342,7 +1408,7 @@ class Plots:
             self._save_figure(fig, out, dpi=300, bbox_inches='tight')
 
     @_themed_plot
-    def multiple_analysis_metric_wrt_x_twinaxis(self, metric_lists, metric_ylabels, metric_xname='mC', metric_x_label=None, metric_labels=None, ticks=[None, None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'log', 'log'], v_key='All', global_ylim=True, normalize=False, unit_change=[1, 1, 1], match_colors=True, fig_size=None, save=True):
+    def multiple_analysis_metric_wrt_x_twinaxis(self, metric_lists, metric_ylabels, metric_xname='mC', metric_x_label=None, metric_labels=None, ticks=[None, None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'log', 'log'], global_ylim=True, normalize=False, unit_change=[1, 1, 1], fig_size=None, save=True):
         """
         Plot two metrics on twin y-axes against a custom x-axis metric.
         
@@ -1363,23 +1429,11 @@ class Plots:
         unit_change : list
             [x_unit, left_metric_unit, right_metric_unit]
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
 
-        zkey_values = []
-        norm_const_list = []
-
-        for a in analysis_list:
-            zkey = self._get_metric_from_sources(a, v_key=None, metric_name=analysis_zkey)
-            zkey = zkey / const.M_sun.value if r'M$_{\odot}$' in analysis_zlabel else zkey
-            zkey_values.append(zkey)
-            if normalize:
-                normalization_const = self._get_metric_from_sources(a, v_key=None, metric_name=normalize)
-                norm_const_list.append(normalization_const)
-            else:
-                norm_const_list.append(1.0)
+        zkey_values, norm_const_list = self._analysis_parameters(
+            analysis_list, analysis_zkey, normalize, analysis_zlabel=analysis_zlabel,
+            convert_solar=True, by_velocity=False)
         
         # Sort by mass for better visualization
         sorted_indices = np.argsort(zkey_values)
@@ -1403,7 +1457,6 @@ class Plots:
         ncols = 1
         fig, axs = self._figure(figsize=fig_size if fig_size is not None else (3.5*ncols, 1*nrows), nrows=nrows, ncols=ncols, sharex=True)
         
-        markers1 = ['o', 's', '^', 'X', 'v']
         lines1 = [':', '--', '-', '-.', ':']
         markers2 = ['^', 'P', '*', 'X', 'v']
         lines2 = ['-', '-.', ':', '-', '--']
@@ -1591,7 +1644,7 @@ class Plots:
                     ncol=1, loc='lower left')
     
         
-        cbar = fig.colorbar(
+        fig.colorbar(
             sm, 
             ax=axs, 
             label=r'M$_{PBH}$ [M$_\odot$]',
@@ -1609,283 +1662,17 @@ class Plots:
             self._save_figure(fig, out, dpi=300, bbox_inches='tight')
     
     @_themed_plot
-    def multiple_analysis_metric_wrt_v_twinaxis_errorband(self, metric_lists, metric_ylabels, metric_labels=None, ticks=[None, None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'log', 'log'], v_key='All', global_ylim=True, normalize=False, unit_change=[1, 1, 1], match_colors=True, fig_size=None, save=True):
+    def multiple_analysis_metric_wrt_v_twinaxis_errorband(self, metric_lists, metric_ylabels, metric_labels=None, ticks=[None, None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'log', 'log'], global_ylim=True, normalize=False, unit_change=[1, 1, 1], fig_size=None, save=True):
         """
         Plot histogram for multiple analyses.
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
-
-        zkey_values = []
-        norm_const_list = []
-
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, vkey, analysis_zkey)
-            zkey = zkey / const.M_sun.value if r'M$_{\odot}$' in analysis_zlabel else zkey
-            zkey_values.append(zkey)
-            if normalize:
-                normalization_const = self._get_metric_from_sources(a, vkey, normalize)
-                norm_const_list.append(normalization_const)
-            else:
-                norm_const_list.append(1.0)
-        
-
-        mC_min, mC_max = min(zkey_values), max(zkey_values)
-        from matplotlib.colors import LogNorm
-        norm = LogNorm(vmin=mC_min, vmax=mC_max)
-        cmap_full = plt.get_cmap('plasma')
-        cmap = LinearSegmentedColormap.from_list(
-            'plasma_truncated',
-            cmap_full(np.linspace(0, 0.87, 256))  # 0.85 stops before yellow
+        return self._multiple_analysis_metric_wrt_v_twinaxis_impl(
+            metric_lists, metric_ylabels, metric_labels, ticks, analysis_key, analysis_zkey,
+            analysis_zlabel, scale, global_ylim, normalize, unit_change, fig_size, save,
         )
-
-        sm = ScalarMappable(cmap=cmap, norm=norm)
-        sm.set_array([])
-
-        nrows = 1
-        ncols = 1
-        fig, axs = self._figure(figsize=fig_size if fig_size is not None else (3.5*ncols, 1*nrows), nrows=nrows, ncols=ncols, sharex=True)
-        
-        markers1 = ['o', 's', '^', 'X', 'v']
-        lines1 = [':', '--', '-', '-.', ':']
-        markers2 = ['^', 'P', '*', 'X', 'v']
-        lines2 = ['-', '-.', ':', '-', '--']
-
-        # ✅ STEP 1: Collect ALL data to determine global limits
-        all_v_data = []
-        all_y1_data = []  # Left axis data
-        all_y2_data = []  # Right axis data
-        
-        for i, analysis_dict in enumerate(analysis_list):
-            normalization_const = norm_const_list[i]
-            
-            # Collect left axis data
-            for j, metric_name in enumerate(metric_lists[0]):
-                for v in analysis_dict.keys():
-                    if 'V' not in v:
-                        continue
-                    entry = analysis_dict[v]
-                    mc = entry.get('mc')
-                    if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
-                        continue
-                    v_inf = mc['v_inf'] * unit_change[0]
-                    metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
-                    
-                    if metric is None:
-                        continue
-                    
-                    metric = metric * unit_change[1]
-                    if normalize:
-                        metric = metric / normalization_const
-                    
-                    all_v_data.append(v_inf)
-                    all_y1_data.append(metric)
-            
-            # Collect right axis data
-            for j, metric_name in enumerate(metric_lists[1]):
-                for v in analysis_dict.keys():
-                    if 'V' not in v:
-                        continue
-                    entry = analysis_dict[v]
-                    mc = entry.get('mc')
-                    if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
-                        continue
-                    
-                    metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
-                    if metric is None:
-                        continue
-                    
-                    metric = metric * unit_change[2]
-                    if normalize:
-                        metric = metric / normalization_const
-                    
-                    all_y2_data.append(metric)
-
-        # ✅ Compute global limits
-        v_array = np.array(all_v_data)
-        y1_array = np.array(all_y1_data)
-        y2_array = np.array(all_y2_data)
-        
-        xlim = (v_array.min(), v_array.max())
-        
-        if scale[1] == 'log':
-            y1_valid = y1_array[y1_array > 0]
-            ylim_left = (y1_valid.min() * 0.8, y1_valid.max() * 1.2)
-        else:
-            ylim_left = (y1_array.min() * 0.95, y1_array.max() * 1.05)
-        
-        if scale[2] == 'log':
-            y2_valid = y2_array[y2_array > 0]
-            ylim_right = (y2_valid.min() * 0.8, y2_valid.max() * 1.2)
-        else:
-            ylim_right = (y2_array.min() * 0.95, y2_array.max() * 1.05)
-
-        print(f"✅ Global limits: x={xlim}, y_left={ylim_left}, y_right={ylim_right}")
-        ax1 = axs
-        ax2 = ax1.twinx()
-
-        if metric_labels:
-            handles_left = []
-            labels_left = []
-            handles_right = []
-            labels_right = []
-
-        # plotting settings
-        msize = 0
-        lwidth = 1
-        alpha = 1
-        
-        # ✅ STEP 2: Plot with global limits
-        for i, analysis_dict in enumerate(analysis_list):
-            zkey = zkey_values[i]
-            normalization_const = norm_const_list[i]
-            mC = zkey_values[i]
-            color = cmap(norm(mC))
-            
-            # Plot left axis metrics (metric_lists[0])
-            for j, metric_name in enumerate(metric_lists[0]):
-                metric_array = []
-                v_array = []
-                for v in analysis_dict.keys():
-                    if 'V' not in v:
-                        continue
-                    entry = analysis_dict[v]
-                    mc = entry.get('mc')
-                    if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
-                        continue
-                    v_inf = mc['v_inf'] * unit_change[0]
-                    
-                    metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
-                    metric = metric * unit_change[1]
-
-                    if metric is None:
-                        metric = 0
-
-                    metric_array.append(metric)
-                    v_array.append(v_inf)
-
-                v = np.asarray(v_array)
-                y = np.asarray(metric_array)
-
-                if metric_labels and i == 0:
-                    metric_label = metric_labels[0][j]
-                else:
-                    metric_label = None
-                
-                if normalize:
-                    y = y / normalization_const
-                
-                ax1.set_yscale(scale[1])
-                if ticks[1] is not None:    
-                    ax1.set_yticks(ticks[1])
-
-
-                ax1.plot(v, y, marker=markers1[j], linestyle=lines1[j], alpha=alpha, 
-                        label=metric_label, color=color, markersize=msize, 
-                        linewidth=lwidth, markeredgecolor='none', markeredgewidth=0)
-                
-                if metric_labels and i == 0:
-                    handles_left.append(plt.Line2D([0], [0], marker=markers1[j], linestyle=lines1[j], color='black', markersize=8 if msize>0 else 0, linewidth=2, markeredgecolor='black', markeredgewidth=0.6))
-                    labels_left.append(metric_label)
-            
-            # Plot right axis metrics (metric_lists[1])
-            for j, metric_name in enumerate(metric_lists[1]):
-                metric_array = []
-                v_array = []
-                for v in analysis_dict.keys():
-                    if 'V' not in v:
-                        continue
-                    entry = analysis_dict[v]
-                    mc = entry.get('mc')
-                    if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
-                        continue
-                    v_inf = mc['v_inf'] * unit_change[0]
-                    
-                    metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
-                    metric = metric * unit_change[2]
-                    if metric is None:
-                        metric = 0
-
-                    metric_array.append(metric)
-                    v_array.append(v_inf)
-
-                v = np.asarray(v_array)
-                y = np.asarray(metric_array)
-
-                if metric_labels and i == 0:
-                    metric_label = metric_labels[1][j]
-                else:
-                    metric_label = None
-                
-                if normalize:
-                    y = y / normalization_const
-                
-                ax2.set_yscale(scale[2])
-                if ticks[2] is not None:
-                    ax2.set_yticks(ticks[2])
-
-                ax2.plot(v, y, marker=markers2[j], linestyle=lines2[j], alpha=alpha, 
-                        label=metric_label, color=color, markersize=msize, 
-                        linewidth=lwidth, markeredgecolor='none', markeredgewidth=0)
-                
-                if metric_labels and i == 0:
-                    handles_right.append(plt.Line2D([0], [0], marker=markers2[j], linestyle=lines2[j], color='black', markersize=8 if msize>0 else 0, linewidth=2, markeredgecolor='black', markeredgewidth=0.6))
-                    labels_right.append(metric_label)
-
-        # ✅ STEP 3: Apply global limits
-        if global_ylim:
-            axs.set_xlim(xlim)
-            ax1.set_ylim(ylim_left)
-            ax2.set_ylim(ylim_right)
-            ax2.set_yscale(scale[2])
-            # print(f"Formatter function: {plu.sci_notation_latex}") 
-            # ax2.yaxis.set_major_formatter(FuncFormatter(plu.log_tick_formatter))
-
-        if ticks[1] is not None:    
-            ax1.set_yticks(ticks[1])
-        if ticks[2] is not None:
-            ax2.set_yticks(ticks[2])
-
-
-        # Set xlabel only on bottom panel
-        axs.set_xlabel(r'v$_\infty$ [km s$^{-1}$]')
-        
-        # Figure-level y-labels
-        fig.text(0.007, 0.4, metric_ylabels[0], rotation=90, va='center', ha='center', fontsize=11)
-        fig.text(0.94, 0.4, metric_ylabels[1], rotation=270, va='center', ha='center', fontsize=11)
-        
-        fig.subplots_adjust(hspace=0.0, left=0.15, right=0.8, top=0.8, bottom=0.01)
-
-        # Combined legend on top panel
-        if metric_labels:
-            all_handles = handles_left + handles_right
-            all_labels = labels_left + labels_right
-            axs.legend(all_handles, all_labels, frameon=False, fontsize=10, 
-                    ncol=1, loc='lower left')
-    
-        
-        cbar = fig.colorbar(
-            sm, 
-            ax=axs, 
-            label=r'M$_{PBH}$ [M$_\odot$]',
-            orientation='horizontal',  # ✅ Make it horizontal
-            location='top',            # ✅ Place on top
-            pad=0.0,                  # ✅ Padding from plot
-            aspect=30,                 # ✅ Width-to-height ratio
-            shrink=1                 # ✅ Make it shorter than full width
-        )
-
-        if save:
-            metricsname = "_".join([plu.latex_label_key(ylabel) for ylabel in metric_ylabels])
-            figname = f'multiple_analysis_{metricsname}_twinaxis_vs_v_multipanel.png'
-            out = os.path.join(self.plots_dir, figname)
-            self._save_figure(fig, out, dpi=300, bbox_inches='tight')
 
     @_themed_plot
-    def multiple_analysis_metric_wrt_v_multipanel(self, metric_list, metric_ylabel, metric_labels=None, analysis_key = 'All', analysis_zkey = 'mC', analysis_zlabel = [r'M$_{PBH}$', r'M$_{\odot}$'], scale = 'log', v_key = 'All', unit_change=[1e-3, 1, 1], normalize='importance_sampling_size', fig_size=None, save=True):
+    def multiple_analysis_metric_wrt_v_multipanel(self, metric_list, metric_ylabel, metric_labels=None, analysis_key = 'All', analysis_zkey = 'mC', analysis_zlabel = [r'M$_{PBH}$', r'M$_{\odot}$'], scale = 'log', unit_change=[1e-3, 1, 1], normalize='importance_sampling_size', fig_size=None, save=True):
         """
         Plot histogram for multiple analyses.
         """
@@ -1895,12 +1682,7 @@ class Plots:
             for a in self.analysis_list:
                 analysis_list = [a for a in self.analysis_dicts if a.get_name() in analysis_key]
 
-        zkey_values = []
-
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, vkey, analysis_zkey)
-            zkey_values.append(zkey)
+        zkey_values, _ = self._analysis_parameters(analysis_list, analysis_zkey, False)
             
 
 
@@ -1924,7 +1706,7 @@ class Plots:
                     mc = entry.get('mc')
                     if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                         continue
-                    v_inf = mc['v_inf'] * unit_change[0]
+                    v_inf = mc['v_inf'] * unit_change[0]  # [caller-selected velocity unit]
                     
                     metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
 
@@ -1994,7 +1776,7 @@ class Plots:
             self._save_figure(fig, out, dpi=300)
 
     @_themed_plot
-    def multiple_analysis_metric_wrt_v(self, metric_list, metric_ylabel, metric_labels=None, analysis_key = 'All', analysis_zkey = 'mC', analysis_zlabel = r'M$_{PBH}$', scale = 'log', v_key = 'All', fig_size=None, save=True):
+    def multiple_analysis_metric_wrt_v(self, metric_list, metric_ylabel, metric_labels=None, analysis_key = 'All', analysis_zkey = 'mC', save=True):
         """
         Plot histogram for multiple analyses.
         """
@@ -2034,9 +1816,8 @@ class Plots:
                     mc = entry.get('mc')
                     if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                         continue
-                    v_inf = mc['v_inf']
-                    
-                    metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
+                    v_inf = mc['v_inf']  # [m/s]
+                    metric = self._get_metric_from_sources(analysis_dict, v, metric_name)  # [same unit as metric_name]
 
                     if metric is None:
                         metric = 0
@@ -2073,7 +1854,7 @@ class Plots:
             self._save_figure(fig, out, dpi=300)
 
     @_themed_plot
-    def multiple_analysis_metric_wrt_v_twinaxis_multipanel(self, metric_lists, metric_ylabels, metric_labels=None, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'log', 'log'], v_key='All', global_ylim=True, normalize=False, unit_change=[1, 1, 1], match_colors=True, fig_size=None, save=True):
+    def multiple_analysis_metric_wrt_v_twinaxis_multipanel(self, metric_lists, metric_ylabels, metric_labels=None, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'log', 'log'], global_ylim=True, normalize=False, unit_change=[1, 1, 1], match_colors=True, fig_size=None, save=True):
         """
         Plot two sets of metrics on twin y-axes in multi-panel layout.
         Each panel represents one analysis with left and right y-axes.
@@ -2091,23 +1872,9 @@ class Plots:
         normalize : bool
             Whether to normalize by importance_sampling_size
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
     
-        zkey_values = []
-        norm_const_list = []
-    
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, vkey, analysis_zkey)
-            zkey_values.append(zkey)
-            if normalize:
-                normalization_const = self._get_metric_from_sources(a, vkey, normalize)
-                norm_const_list.append(normalization_const)
-            else:
-                norm_const_list.append(1.0)
+        zkey_values, norm_const_list = self._analysis_parameters(analysis_list, analysis_zkey, normalize)
             
     
         nrows = len(analysis_list)
@@ -2147,7 +1914,7 @@ class Plots:
                     mc = entry.get('mc')
                     if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                         continue
-                    v_inf = mc['v_inf'] * unit_change[0]
+                    v_inf = mc['v_inf'] * unit_change[0]  # [caller-selected velocity unit]
                     
                     metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
 
@@ -2189,7 +1956,7 @@ class Plots:
                     mc = entry.get('mc')
                     if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                         continue
-                    v_inf = mc['v_inf'] * unit_change[0]
+                    v_inf = mc['v_inf'] * unit_change[0]  # [caller-selected velocity unit]
                     
                     metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
                     metric = metric * unit_change[2]
@@ -2353,17 +2120,10 @@ class Plots:
         metric_masks : list of lists, optional
             [[left_masks], [right_masks]] - masks for filtering data
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
         
         # Get z-axis values (e.g., mC) for each analysis
-        zkey_values = []
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, v_key=None, metric_name=analysis_zkey)
-            zkey_values.append(zkey)
+        zkey_values, _ = self._analysis_parameters(analysis_list, analysis_zkey, False, by_velocity=False)
         
         # Create multi-panel figure
         nrows = len(analysis_list)
@@ -2402,15 +2162,14 @@ class Plots:
                     
                     # Collect data for each v_inf
                     for v in analysis_dict.keys():
-                        if 'V' not in v:
+                        if 'V' not in v or (v_key != 'All' and v != v_key):
                             continue
                         
                         entry = analysis_dict[v]
                         mc = entry.get('mc')
                         if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                             continue
-                        v_inf = mc['v_inf']
-                        
+                        v_inf = mc['v_inf']  # [m/s]
                         metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
                         
                         # Apply mask if provided
@@ -2458,6 +2217,8 @@ class Plots:
                         widths=4,
                         side=side
                     )
+                    if metric_labels and axis_idx < len(metric_labels) and metric_idx < len(metric_labels[axis_idx]):
+                        vp['bodies'][0].set_label(metric_labels[axis_idx][metric_idx])
                     
                     # Style violins
                     color_idx = n + m*axis_idx
@@ -2495,7 +2256,7 @@ class Plots:
             
             # Add analysis label
             ax2.text(0.95, 0.95, 
-                    fr'{analysis_zlabel[0]}={plu.sci_notation_latex(zkey/const.M_sun.value)} {analysis_zlabel[1]}',
+                    fr'{analysis_zlabel[0]}={plu.sci_notation_latex(kilograms_to_solar_masses(zkey))} {analysis_zlabel[1]}',
                     transform=ax2.transAxes, rotation=0, ha='right', va='top', fontsize=8)
 
             if scale[0] == 'linear':
@@ -2573,18 +2334,9 @@ class Plots:
             ax1.set_ylim(ylim_left)
             ax2.set_ylim(ylim_right)
         
-        # # ✅ LEGEND
-        # if metric_labels:
-        #     from matplotlib.patches import Rectangle
-        #     handles = []
-        #     labels = []
-        #     for label in metric_labels[0]:
-        #         handles.append(Rectangle((0, 0), 1, 1, facecolor=cmap(n), alpha=0.6))
-        #         labels.append(label)
-        #     for label in metric_labels[1]:
-        #         handles.append(Rectangle((0, 0), 1, 1, facecolor=cmap(n + m), alpha=0.6))
-        #         labels.append(label)
-        #     ax1.legend(handles, labels, frameon=False, fontsize=9, loc='upper left')
+        if metric_labels:
+            ax1.legend(frameon=False, fontsize=9, loc='upper left')
+            ax2.legend(frameon=False, fontsize=9, loc='upper right')
         
         fig.subplots_adjust(left=0.15, right=0.85, hspace=0,top=0.95, bottom=0.15)
     
@@ -2593,12 +2345,12 @@ class Plots:
         
         if save:
             metricsname = "_".join([plu.latex_label_key(ylabel) for ylabel in metric_ylabels])
-            figname = f'multiple_analysis_{metricsname}_twinaxis_vs_v.png'
+            figname = save_as or f'multiple_analysis_{metricsname}_twinaxis_vs_v.png'
             out = os.path.join(self.plots_dir, figname)
             self._save_figure(fig, out, dpi=300, bbox_inches='tight')
 
     @_themed_plot
-    def multiple_analysis_metric_array_wrt_v_twinaxis_violin(self, metric_lists, metric_ylabels, metric_labels=None, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], v_key='All', scale=['log', 'log'], unit_change=[1e-3, 1, 1], global_ylim=False, metric_masks=None, fig_size=None, save_as=None, save=True):
+    def multiple_analysis_metric_array_wrt_v_twinaxis_violin(self, metric_lists, metric_ylabels, metric_labels=None, analysis_key='All', analysis_zkey='mC', scale=['log', 'log'], unit_change=[1e-3, 1, 1], global_ylim=False, metric_masks=None, fig_size=None, save=True):
             """
             Plot array metrics (like semi_major_axes) as violin plots with twin y-axes in multi-panel layout.
             Each panel represents one analysis, with two sets of violins (one per y-axis).
@@ -2614,17 +2366,10 @@ class Plots:
             metric_masks : list of lists, optional
                 [[left_masks], [right_masks]] - masks for filtering data
             """
-            if analysis_key == 'All':
-                analysis_list = list(self.analysis_dicts.values())
-            elif isinstance(analysis_key, list):
-                analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+            analysis_list = self._select_analysis_dicts(analysis_key)
             
             # Get z-axis values (e.g., mC) for each analysis
-            zkey_values = []
-            for a in analysis_list:
-                vkey = list(a.keys())[0]
-                zkey = self._get_metric_from_sources(a, v_key=None, metric_name=analysis_zkey)
-                zkey_values.append(zkey)
+            zkey_values, _ = self._analysis_parameters(analysis_list, analysis_zkey, False, by_velocity=False)
             
             # Create multi-panel figure
             nrows = 1
@@ -2664,8 +2409,7 @@ class Plots:
                             mc = entry.get('mc')
                             if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                                 continue
-                            v_inf = mc['v_inf']
-
+                            v_inf = mc['v_inf']  # [m/s]
                             if v not in datadict.keys():
                                 datadict[v] = {'v_inf': v_inf*unit_change[0], 'data': []}
                             
@@ -2828,18 +2572,19 @@ class Plots:
                 ax1.set_ylim(ylim_left)
                 ax2.set_ylim(ylim_right)
             
-            # # ✅ LEGEND
-            # if metric_labels:
-            #     from matplotlib.patches import Rectangle
-            #     handles = []
-            #     labels = []
-            #     for label in metric_labels[0]:
-            #         handles.append(Rectangle((0, 0), 1, 1, facecolor=cmap(n), alpha=0.6))
-            #         labels.append(label)
-            #     for label in metric_labels[1]:
-            #         handles.append(Rectangle((0, 0), 1, 1, facecolor=cmap(n + m), alpha=0.6))
-            #         labels.append(label)
-            #     ax1.legend(handles, labels, frameon=False, fontsize=9, loc='upper left')
+            if metric_labels:
+                from matplotlib.patches import Patch
+
+                if metric_labels[0]:
+                    ax1.legend(
+                        handles=[Patch(facecolor=cmap(n), label=', '.join(metric_labels[0]))],
+                        frameon=False, fontsize=9, loc='upper left',
+                    )
+                if len(metric_labels) > 1 and metric_labels[1]:
+                    ax2.legend(
+                        handles=[Patch(facecolor=cmap(n + m), label=', '.join(metric_labels[1]))],
+                        frameon=False, fontsize=9, loc='upper right',
+                    )
             
             fig.subplots_adjust(left=0.12, right=0.88, top=0.95, bottom=0.15)
     
@@ -2851,7 +2596,7 @@ class Plots:
 
 
     @_themed_plot
-    def multiple_analysis_metric_gaussian_kde_multipanel(self, metric_xnames, metric_ynames, metric_xlabel, metric_ylabel, cmaps, reverse_axes=None, ticks=None, percentage_annotations=None, add_negative_top_axis=False, cut=0.0, time_stamp=None, analysis_key='All', analysis_zkey='mC', mean_annotations=False, analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], v_key='All', scale=['linear', 'linear', 'linear'], unit_change=[1, 1, 1], ranges=None, global_ylim=False, metric_mask=None, bw_adjust=0.7, thresh=0.1, plot_outliers=True, fig_size=None, save_as=None, save=True):
+    def multiple_analysis_metric_gaussian_kde_multipanel(self, metric_xnames, metric_ynames, metric_xlabel, metric_ylabel, cmaps, reverse_axes=None, ticks=None, percentage_annotations=None, add_negative_top_axis=False, cut=0.0, time_stamp=None, analysis_key='All', analysis_zkey='mC', mean_annotations=False, scale=['linear', 'linear', 'linear'], unit_change=[1, 1, 1], ranges=None, metric_mask=None, bw_adjust=0.7, thresh=0.1, plot_outliers=True, fig_size=None, save_as=None, save=True):
         """
         Plot array metrics as Gaussian KDE per v per analysis in multi-panel layout.
         Optionally overlay scatter points for outliers (points outside KDE contours).
@@ -2869,10 +2614,7 @@ class Plots:
         plot_outliers : bool
             Whether to plot scatter points outside KDE contours
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
         
         # Create multi-panel figure
         nrows = len(analysis_list)
@@ -2907,7 +2649,7 @@ class Plots:
                     metric_y = self._get_metric_from_sources(analysis_dict, v, metric_yname)
 
                     if time_stamp:
-                        times = self._get_metric_from_sources(analysis_dict, v, 'times')
+                        times = self._get_metric_from_sources(analysis_dict, v, 'times')  # [yr]
                     
                     # Apply mask if provided
                     if metric_mask is not None:
@@ -2917,7 +2659,7 @@ class Plots:
                             print(f"Row {row_idx}, col {col_idx}: Applying mask (sum={np.sum(mask)}), len={len(mask)} to x_array {len(metric_x)}, y_array {len(metric_y)}")
                             metric_x = [m for j, m in enumerate(metric_x) if mask[j]]
                             metric_y = [m for j, m in enumerate(metric_y) if mask[j]]
-                            times = [t for j, t in enumerate(times) if mask[j]]
+                            times = [t for j, t in enumerate(times) if mask[j]]  # [yr]
                     # Process metrics
                     def process_metric(m, unit_factor, n=None, unit_factor_n=None):
                         if time_stamp:
@@ -2925,15 +2667,15 @@ class Plots:
                             filtered_m = []
                             filtered_n = []
                             # If time_stamp is provided, filter metric values to only include the closest time point to the specified time_stamp
-                            for mm, time, nn in zip(m, times, n):
-                                time = np.asarray(time)
-                                time_stamp_array = np.full_like(time, time_stamp)
-                                time_diffs = np.abs(time - time_stamp_array)
+                            for mm, time, nn in zip(m, times, n):  # [yr] time
+                                time = np.asarray(time)  # [yr]
+                                time_stamp_array = np.full_like(time, time_stamp)  # [yr]
+                                time_diffs = np.abs(time - time_stamp_array)  # [yr]
                                 # print(f"  Time filtering: {len(time_diffs)} time differences calculated")
                                 if len(time_diffs) == 0:
                                     skipped += 1
                                     continue
-                                min_time_diff = np.min(time_diffs)
+                                min_time_diff = np.min(time_diffs)  # [yr]
                                 if min_time_diff <= 6:  # Only consider values within 6 years of the time_stamp
                                     closest_idx = np.argmin(time_diffs)
                                     mm_closest = mm[closest_idx]
@@ -2951,16 +2693,7 @@ class Plots:
                                 #     filtered_n.append(float(nn * unit_factor_n)) 
                             print(f"  Time filtering: {skipped} points skipped")
                             return filtered_m, filtered_n
-                        if isinstance(m, (list, tuple)):
-                            if len(m) > 2:
-                                m = m[1:-1]
-                            if len(m) == 0:
-                                return []
-                            return [float(mm * unit_factor) for mm in m if np.size(mm) > 0]
-                        elif isinstance(m, np.ndarray) and m.ndim > 0:
-                            return (m.flatten() * unit_factor).tolist()
-                        else:
-                            return [float(m * unit_factor)]
+                        return _flatten_metric_values(m, unit_factor)
                     
                     if time_stamp:
                         data_x, data_y = process_metric(metric_x, unit_change[0], n=metric_y, unit_factor_n=unit_change[1])
@@ -2973,7 +2706,7 @@ class Plots:
                     y_array = np.array(data_y)
         
                     # Filter invalid
-                    valid_mask = np.isfinite(x_array) & np.isfinite(y_array) & (y_array > 0)
+                    valid_mask = _finite_positive_pair(x_array, y_array)
                     x_array = x_array[valid_mask]
                     y_array = y_array[valid_mask]
                     
@@ -2984,11 +2717,9 @@ class Plots:
                         continue
 
                     if add_negative_top_axis:
-                        from matplotlib.ticker import FuncFormatter
-
                         ax_top = axs[row_idx, col_idx].secondary_xaxis('top', functions=(lambda x: -x, lambda x: -x))
 
-                        ax_top.set_xlabel(f'', fontsize=9)
+                        ax_top.set_xlabel('', fontsize=9)
 
                         # if ticks and ticks[0] is not None:
                         #     ax_top.set_xticks([-t for t in ticks[0]])
@@ -3034,17 +2765,19 @@ class Plots:
                         label=None,
                     )
                     sns.kdeplot(x=metric_xname, y=metric_yname, data=df, ax=axs[row_idx, col_idx], cmap=cmap, **kde_kw)
-                    axs[row_idx, col_idx].set_ylabel(f'', fontsize=9)
-                    axs[row_idx, col_idx].set_xlabel(f'', fontsize=9)
-                    kde = gaussian_kde(np.vstack([x_array, y_array]), bw_method='scott')
-                    kde.set_bandwidth(kde.factor * kde_kw['bw_adjust'])  # ← Match your bw_adjust=0.7
-                    density = kde(np.vstack([x_array, y_array]))
-                    threshold = kde_kw['thresh'] * density.max()
-                    print(f"  {np.sum(density < threshold)} outliers detected")
-                    mask_outliers = density < threshold
-
-                    
-                    axs[row_idx, col_idx].scatter(x_array[mask_outliers], y_array[mask_outliers], color=cc, s=2, edgecolor=cc, linewidth=0.5, zorder=10, alpha=0.8)
+                    axs[row_idx, col_idx].set_ylabel('', fontsize=9)
+                    axs[row_idx, col_idx].set_xlabel('', fontsize=9)
+                    if plot_outliers:
+                        kde = gaussian_kde(np.vstack([x_array, y_array]), bw_method='scott')
+                        kde.set_bandwidth(kde.factor * kde_kw['bw_adjust'])
+                        density = kde(np.vstack([x_array, y_array]))  # [1/(x unit * y unit)]
+                        threshold = kde_kw['thresh'] * density.max()
+                        mask_outliers = density < threshold
+                        axs[row_idx, col_idx].scatter(
+                            x_array[mask_outliers], y_array[mask_outliers],
+                            color=cc, s=2, edgecolor=cc, linewidth=0.5,
+                            zorder=10, alpha=0.8,
+                        )
 
                     # ============ FORMATTING ============
 
@@ -3066,7 +2799,7 @@ class Plots:
                         axs[row_idx, col_idx].tick_params(labelleft=False)       
 
                     if percentage_annotations:
-                        within_percentage = np.sum([x_mask & y_mask]) / len(x_mask) * 100 if ranges is not None and ranges[0] is not None else 100
+                        within_percentage = _within_percentage(x_mask, y_mask) if ranges is not None and ranges[0] is not None else 100
                         axs[row_idx, col_idx].annotate(f'{np.round(within_percentage, 0):.0f}\\%', xy=(0.8, 0.3+0.2*i), xycoords='axes fraction', ha='right', va='bottom', fontsize=9, color=cc)
                     
                     if mean_annotations and i == 1:
@@ -3080,14 +2813,14 @@ class Plots:
 
                     if row_idx < nrows - 1:
                         axs[row_idx, col_idx].tick_params(labelbottom=False)
-                    print(f'  ✓ Finished subplot')
+                    print('  ✓ Finished subplot')
                     if row_idx == 0:
-                        v_inf = np.round(v_inf * 1e-3, 1)  # Convert to km/s and round
+                        v_inf = np.round(v_inf * 1e-3, 1)  # [km/s]
                         v_inf_label = f'{v_inf:.0f}'
                         # axs[row_idx, col_idx].xaxis.set_label_position("top")  # ✅ Explicitly set top position
                         axs[row_idx, col_idx].set_title(rf'{v_inf_label}', fontsize=9, rotation=0)
                     if col_idx == ncols - 1:
-                        zkey = zkey / const.M_sun.value if zkey is not None else None
+                        zkey = kilograms_to_solar_masses(zkey) if zkey is not None else None  # [M_sun]
                         axs[row_idx, col_idx].yaxis.set_label_position("right")  # ✅ Explicitly set right position
                         axs[row_idx, col_idx].set_ylabel(fr'{plu.sci_notation_latex(zkey)}', fontsize=9, rotation=0, labelpad=13, va='center')
 
@@ -3210,7 +2943,7 @@ class Plots:
 
         range_limits = []
         for i in range(samples.shape[1]):
-            if ranges[i] is not None:
+            if ranges is not None and ranges[i] is not None:
                 range_limits.append(ranges[i])
             else:
                 col = samples[:, i]
@@ -3221,6 +2954,7 @@ class Plots:
         
         fig = corner.corner(
             samples,
+            axes_scale=scale,
             labels=metric_labels,
             labelsize=12,               # ← Axis label font size
             quantiles=quantiles,
@@ -3237,7 +2971,8 @@ class Plots:
         )
         
         # plt.suptitle(f'{analysis_name}', fontsize=14, y=0.995)
-        fig.set_size_inches(fig_size) 
+        if fig_size is not None:
+            fig.set_size_inches(fig_size)
         fig.subplots_adjust(hspace=0.0,wspace=0.0)
         
         if save:
@@ -3249,7 +2984,7 @@ class Plots:
         
         return fig
     @_themed_plot
-    def multiple_analysis_metric_timeseries_gaussian_kde_multipanel(self, metric_xnames, metric_ynames, metric_xlabel, metric_ylabel, levels, cmaps, dt, reverse_axes=None, ticks=None, percentage_annotations=None, add_negative_top_axis=False, cut=0.0, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], v_key='All', scale=['linear', 'linear', 'linear'], unit_change=[1, 1, 1], ranges=None, global_ylim=False, metric_mask=None, bw_adjust=0.7, thresh=0.1, plot_outliers=True, fig_size=None, save_as=None, save=True):
+    def multiple_analysis_metric_timeseries_gaussian_kde_multipanel(self, metric_xnames, metric_ynames, metric_xlabel, metric_ylabel, levels, cmaps, dt, ticks=None, percentage_annotations=None, cut=0.0, analysis_key='All', scale=['linear', 'linear', 'linear'], unit_change=[1, 1, 1], ranges=None, metric_mask=None, bw_adjust=0.7, thresh=0.1, fig_size=None, save_as=None, save=True):
         """
         Plot array metrics as Gaussian KDE per v per analysis in multi-panel layout.
         Optionally overlay scatter points for outliers (points outside KDE contours).
@@ -3267,10 +3002,7 @@ class Plots:
         plot_outliers : bool
             Whether to plot scatter points outside KDE contours
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
         
         # Create multi-panel figure
         nrows = len(analysis_list)
@@ -3342,7 +3074,7 @@ class Plots:
                     y_array = np.array(data_y)
         
                     # Filter invalid
-                    valid_mask = np.isfinite(x_array) & np.isfinite(y_array) & (y_array > 0)
+                    valid_mask = _finite_positive_pair(x_array, y_array)
                     x_array = x_array[valid_mask]
                     y_array = y_array[valid_mask]
                     
@@ -3354,7 +3086,7 @@ class Plots:
                     if scale[0] == 'log':
                         # Take log of x-values for KDE computation
                         x_array_kde = np.log10(x_array)  # or np.log() for natural log
-                        print(f"  Using log-transformed x-axis for KDE")
+                        print("  Using log-transformed x-axis for KDE")
                     else:
                         x_array_kde = x_array
 
@@ -3395,7 +3127,7 @@ class Plots:
                     # Compute density for outlier detection (using log-transformed x)
                     kde = gaussian_kde(np.vstack([x_array_kde, y_array]), bw_method='scott')
                     kde.set_bandwidth(kde.factor * kde_kw['bw_adjust'])
-                    density = kde(np.vstack([x_array_kde, y_array]))
+                    density = kde(np.vstack([x_array_kde, y_array]))  # [1/y unit]
                     threshold = kde_kw['thresh'] * density.max()
                     mask_outliers = density < threshold
 
@@ -3406,7 +3138,7 @@ class Plots:
 
 
                     df = pd.DataFrame({metric_xname: x_array, metric_yname: y_array})
-                    within_percentage = np.sum([x_mask & y_mask]) / len(x_mask) * 100 if ranges is not None and ranges[0] is not None else 100
+                    within_percentage = _within_percentage(x_mask, y_mask) if ranges is not None and ranges[0] is not None else 100
                     # ============ GAUSSIAN KDE ============
                     # KDE parameters
                     kde_kw = dict(
@@ -3420,11 +3152,11 @@ class Plots:
                     
                     )
                     sns.kdeplot(x=metric_xname, y=metric_yname, data=df, ax=axs[row_idx, col_idx], cmap=cmap, **kde_kw)
-                    axs[row_idx, col_idx].set_ylabel(f'', fontsize=9)
-                    axs[row_idx, col_idx].set_xlabel(f'', fontsize=9)
+                    axs[row_idx, col_idx].set_ylabel('', fontsize=9)
+                    axs[row_idx, col_idx].set_xlabel('', fontsize=9)
                     kde = gaussian_kde(np.vstack([x_array, y_array]), bw_method='scott')
                     kde.set_bandwidth(kde.factor * kde_kw['bw_adjust'])  # ← Match your bw_adjust=0.7
-                    density = kde(np.vstack([x_array, y_array]))
+                    density = kde(np.vstack([x_array, y_array]))  # [1/(x unit * y unit)]
                     threshold = kde_kw['thresh'] * density.max()
                     print(f"  {np.sum(density < threshold)} outliers detected")
                     mask_outliers = density < threshold
@@ -3469,7 +3201,7 @@ class Plots:
 
 
     @_themed_plot
-    def multiple_analysis_time_series_2dhistogram(self, metric_name, metric_ylabel, time_ylabel, metric_mask=None, ticks=None, dt_fixed=1000, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'linear', 'log'], v_key='All', global_ylim=True, normalize=False, metric_range=None, time_range=None, v_lim=[None, None], time_bins=1000, metric_bins=1000, unit_change=[1, 1, 1], use_existing_time_series=True, fig_size=None, save=True, save_as=None):
+    def multiple_analysis_time_series_2dhistogram(self, metric_name, metric_ylabel, time_ylabel, metric_mask=None, ticks=None, dt_fixed=1000, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'linear', 'log'], v_key='All', global_ylim=True, normalize=False, metric_range=None, time_range=None, v_lim=[None, None], time_bins=1000, metric_bins=1000, unit_change=[1, 1, 1], use_existing_time_series=True, fig_size=None, save=True, save_as=None):  # [yr] dt_fixed
         """
         Plot 2D histogram of time series metric in multi-panel layout.
         Each panel represents one analysis system.
@@ -3501,17 +3233,10 @@ class Plots:
         vmax : float, optional
             Maximum value for colorbar
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
         
         # Get z-axis values (e.g., mC) for each analysis
-        zkey_values = []
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, vkey, analysis_zkey)
-            zkey_values.append(zkey)
+        zkey_values, _ = self._analysis_parameters(analysis_list, analysis_zkey, False)
         
         # Create multi-panel figure
         nrows = len(analysis_list)
@@ -3546,8 +3271,8 @@ class Plots:
                     continue
                 
                 # Get time series arrays
-                time_series = self._get_metric_from_sources(analysis_dict, v, 'times')
-                metric_series = self._get_metric_from_sources(analysis_dict, v, metric_name)
+                time_series = self._get_metric_from_sources(analysis_dict, v, 'times')  # [yr]
+                metric_series = self._get_metric_from_sources(analysis_dict, v, metric_name)  # [same unit as metric_name]
                 
                 if time_series is None or metric_series is None:
                     all_histograms.append(None)
@@ -3560,33 +3285,33 @@ class Plots:
                     mask = self.resolve_mask(analysis, metric_mask, v)
                     if mask is not None:
                         mask = np.asarray(mask)
-                        metric_series = [m for j, m in enumerate(metric_series) if mask[j]]
-                        time_series = [m for j, m in enumerate(time_series) if mask[j]]
+                        metric_series = [m for j, m in enumerate(metric_series) if mask[j]]  # [same unit as metric_name]
+                        time_series = [m for j, m in enumerate(time_series) if mask[j]]  # [yr]
                 
                 # Process time series
                 all_times, all_metrics = self.process_timeseries_metric(
                     time_series=time_series, 
                     metric_series=metric_series, 
                     dt_fixed=dt_fixed
-                )
+                )  # [yr], [same unit as metric_name]
                 
                 if len(all_times) == 0:
                     all_histograms.append(None)
                     continue
                 
                 # Convert to arrays
-                time_array = np.concatenate(all_times)
-                metric_array = np.concatenate(all_metrics)
+                time_array = np.concatenate(all_times)  # [yr]
+                metric_array = np.concatenate(all_metrics)  # [same unit as metric_name]
                 
                 # Determine ranges
-                time_range_used = time_range if time_range else (time_array.min(), time_array.max())
+                time_range_used = time_range if time_range else (time_array.min(), time_array.max())  # [yr]
                 metric_range_used = metric_range if metric_range else (metric_array.min(), metric_array.max())
                 
-                bin_width = dt_fixed
-                time_bins_array = np.arange(time_range_used[0], time_range_used[1] + bin_width, bin_width)
+                bin_width = dt_fixed  # [yr]
+                time_bins_array = np.arange(time_range_used[0], time_range_used[1] + bin_width, bin_width)  # [same unit as time_array]
 
-                valid_mask = np.isfinite(time_array) & np.isfinite(metric_array) & (metric_array > 0)
-                time_array = time_array[valid_mask]
+                valid_mask = _finite_positive_pair(time_array, metric_array)
+                time_array = time_array[valid_mask]  # [yr]
                 metric_array = metric_array[valid_mask]
         
 
@@ -3676,7 +3401,7 @@ class Plots:
         # ✅ Add colorbars (one for the all rows since they share the same norm)
 
         if first_pcm is not None:
-            cbar = fig.colorbar(
+            fig.colorbar(
                 first_pcm,
                 label='Counts',
                 location='right',
@@ -3699,7 +3424,7 @@ class Plots:
         return self.time_series_dicts
 
     @_themed_plot
-    def multiple_analysis_time_series_2dhistogram_multipanel(self, metric_name, metric_ylabel, time_ylabel, ticks=[None, None, None], metric_mask=None, dt_fixed=1000, survivor_per_at_t=False, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'linear', 'log'], v_key='All', global_ylim=True, normalize=False, metric_range=None, time_range=None, v_lim=[None, None], time_bins=1000, metric_bins=1000, unit_change=[1, 1, 1], use_existing_time_series=True, fig_size=None, save=True, save_as=None):
+    def multiple_analysis_time_series_2dhistogram_multipanel(self, metric_name, metric_ylabel, time_ylabel, ticks=[None, None, None], metric_mask=None, dt_fixed=1000, survivor_per_at_t=False, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'linear', 'log'], v_key='All', global_ylim=True, normalize=False, metric_range=None, time_range=None, v_lim=[None, None], time_bins=1000, metric_bins=1000, unit_change=[1, 1, 1], use_existing_time_series=True, fig_size=None, save=True, save_as=None):  # [yr] dt_fixed
         """
         Plot 2D histogram of time series metric in multi-panel layout.
         Each panel represents one analysis system.
@@ -3731,17 +3456,10 @@ class Plots:
         vmax : float, optional
             Maximum value for colorbar
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
         
         # Get z-axis values (e.g., mC) for each analysis
-        zkey_values = []
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, vkey, analysis_zkey)
-            zkey_values.append(zkey)
+        zkey_values, _ = self._analysis_parameters(analysis_list, analysis_zkey, False)
 
         
         # Create multi-panel figure
@@ -3766,9 +3484,9 @@ class Plots:
             ax = axs[panel_idx]
             
             # Collect all time series data for this analysis
-            all_times = []
-            all_metrics = []
-            all_lifetimes = []
+            all_times = []  # [yr]
+            all_metrics = []  # [same unit as metric_name]
+            all_lifetimes = []  # [yr]
             survivors = {}
             # if metric_name in self.time_series_dicts.keys() and use_existing_time_series == True:
             #     if panel_idx in self.time_series_dicts[metric_name].keys():
@@ -3789,14 +3507,14 @@ class Plots:
                     continue
                 
                 # Get time series arrays
-                time_series = self._get_metric_from_sources(analysis_dict, v, 'times')
-                metric_series = self._get_metric_from_sources(analysis_dict, v, metric_name)
+                time_series = self._get_metric_from_sources(analysis_dict, v, 'times')  # [yr]
+                metric_series = self._get_metric_from_sources(analysis_dict, v, metric_name)  # [same unit as metric_name]
 
                 if survivor_per_at_t:
-                    lifetime = self._get_metric_from_sources(analysis_dict, v, 'lifetime')
+                    lifetime = self._get_metric_from_sources(analysis_dict, v, 'lifetime')  # [yr]
                     if lifetime is not None:
-                        lifetime = np.array(lifetime)
-                        all_lifetimes.extend(lifetime) 
+                        lifetime = np.array(lifetime)  # [yr]
+                        all_lifetimes.extend(lifetime)  # [yr]
         
 
                 
@@ -3809,29 +3527,29 @@ class Plots:
                     mask = self.resolve_mask(analysis, metric_mask, v)
                     if mask is not None:
                         mask = np.asarray(mask)
-                        metric_series = [m for j, m in enumerate(metric_series) if mask[j]]
-                        time_series = [m for j, m in enumerate(time_series) if mask[j]]
+                        metric_series = [m for j, m in enumerate(metric_series) if mask[j]]  # [same unit as metric_name]
+                        time_series = [m for j, m in enumerate(time_series) if mask[j]]  # [yr]
                 
                 # Process time series
                 times, metrics = self.process_timeseries_metric(
                     time_series=time_series, 
                     metric_series=metric_series,  
                     dt_fixed=dt_fixed
-                )
+                )  # [yr], [same unit as metric_name]
                 if len(times) < 2 or len(metrics) < 2:
                     print(fr"Panel {panel_idx}, v={v}: Not enough data points after processing time series for '{metric_name}'")
                     continue
                 # Convert to arrays
-                time_array = np.concatenate(times)
-                metric_array = np.concatenate(metrics)
+                time_array = np.concatenate(times)  # [yr]
+                metric_array = np.concatenate(metrics)  # [same unit as metric_name]
 
-                all_times.extend(time_array)
-                all_metrics.extend(metric_array)
+                all_times.extend(time_array)  # [yr]
+                all_metrics.extend(metric_array)  # [same unit as metric_name]
                
             if survivor_per_at_t and len(all_lifetimes) > 0:
-                all_lifetimes = np.array(all_lifetimes)
+                all_lifetimes = np.array(all_lifetimes)  # [yr]
                 for t in survivor_per_at_t:
-                    survivors_at_t = (np.sum(all_lifetimes > t) / len(all_lifetimes)) * 100
+                    survivors_at_t = _survivor_percentage(all_lifetimes, t)
                     survivors[t] = survivors_at_t
                     print(rf"Panel {panel_idx}, t={t}: {survivors_at_t:.1f}\\% survivors (n={len(all_lifetimes)})")
             
@@ -3845,20 +3563,20 @@ class Plots:
                 continue
             
             # Convert to arrays
-            time_array = np.array(all_times)
-            metric_array = np.array(all_metrics)
+            time_array = np.array(all_times)  # [yr]
+            metric_array = np.array(all_metrics)  # [same unit as metric_name]
             print(f"Panel {panel_idx}: Collected {len(time_array)} data points for '{metric_name}'")
 
             # Determine ranges
-            time_range_used = time_range if time_range else (time_array.min(), time_array.max())
-            metric_range_used = metric_range if metric_range else (metric_array.min(), metric_array.max())
+            time_range_used = time_range if time_range else (time_array.min(), time_array.max())  # [yr]
+            metric_range_used = metric_range if metric_range else (metric_array.min(), metric_array.max())  # [same unit as metric_array]
 
-            bin_width = dt_fixed
-            time_bins_array = np.arange(time_range_used[0], time_range_used[1] + bin_width, bin_width)
+            bin_width = dt_fixed  # [yr]
+            time_bins_array = np.arange(time_range_used[0], time_range_used[1] + bin_width, bin_width)  # [same unit as time_array]
             
-            valid_mask = np.isfinite(time_array) & np.isfinite(metric_array) & (metric_array > 0)
-            time_array = time_array[valid_mask]
-            metric_array = metric_array[valid_mask]
+            valid_mask = _finite_positive_pair(time_array, metric_array)
+            time_array = time_array[valid_mask]  # [yr]
+            metric_array = metric_array[valid_mask]  # [same unit as metric_array]
         
             
             # Create histogram
@@ -3890,7 +3608,7 @@ class Plots:
             # if scale[1] == 'log':
             #     ax.set_yscale('log')
                 
-            zkey = zkey / const.M_sun.value if zkey is not None else None
+            zkey = kilograms_to_solar_masses(zkey) if zkey is not None else None  # [M_sun]
             # # Add analysis label
             ax.text(0.65, 0.95, 
                 fr'{analysis_zlabel[0]}={plu.sci_notation_latex(zkey)} {analysis_zlabel[1]}',
@@ -3991,7 +3709,7 @@ class Plots:
         # ✅ Add colorbars (one for all rows)
 
         if first_pcm is not None:
-            cbar = fig.colorbar(
+            fig.colorbar(
                 first_pcm, 
                 ax=axs[:].ravel().tolist(),
                 label='Counts',
@@ -4014,7 +3732,7 @@ class Plots:
         return self.time_series_dicts
 
     @_themed_plot
-    def multiple_analysis_time_series_2dhistogram_multipanel_stacked(self, metric_names, metric_ylabels, time_ylabel, ticks=[None, None, None, None], metric_masks=None, mask_labels=None, dt_fixed=1000, survivor_per_at_t=False, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'linear', 'linear', 'log'], v_key='All', global_ylim=True, normalize=False, metric_ranges=None, time_range=None, v_lim=[None, None], time_bins=1000, metric_bins=1000, unit_change=[1, 1, 1], use_existing_time_series=True, fig_size=None, save=True, save_as=None):
+    def multiple_analysis_time_series_2dhistogram_multipanel_stacked(self, metric_names, metric_ylabels, time_ylabel, ticks=[None, None, None, None], metric_masks=None, mask_labels=None, dt_fixed=1000, survivor_per_at_t=False, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=['linear', 'linear', 'linear', 'log'], v_key='All', global_ylim=True, normalize=False, metric_ranges=None, time_range=None, v_lim=[None, None], time_bins=1000, metric_bins=1000, unit_change=[1, 1, 1], use_existing_time_series=True, fig_size=None, save=True, save_as=None):  # [yr] dt_fixed
         """
         Plot 2D histogram of time series metrics in multi-panel layout with stacked subplots.
         Each analysis gets 2 subplots (one per metric) stacked vertically, sharing x-axis (time).
@@ -4032,15 +3750,11 @@ class Plots:
         scale : list of 4 elements
             [time_scale, metric1_scale, metric2_scale, colorbar_scale]
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
         
         # Get z-axis values (e.g., mC) for each analysis
         zkey_values = []
         for a in analysis_list:
-            vkey = list(a.keys())[0]
             zkey = self._get_metric_from_sources(a, None, analysis_zkey)
             zkey_values.append(zkey)
         
@@ -4076,9 +3790,9 @@ class Plots:
                 zkey = zkey_values[analysis_idx]
                 
                 # Collect time series data
-                all_times = []
-                all_metrics = []
-                all_lifetimes = []
+                all_times = []  # [yr]
+                all_metrics = []  # [same unit as metric_name]
+                all_lifetimes = []  # [yr]
                 survivors = {}
                 mask_sum = 0
                 
@@ -4089,11 +3803,11 @@ class Plots:
                     if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
                         continue
                     
-                    time_series = self._get_metric_from_sources(analysis_dict, v, 'times')
-                    metric_series = self._get_metric_from_sources(analysis_dict, v, metric_name)
+                    time_series = self._get_metric_from_sources(analysis_dict, v, 'times')  # [yr]
+                    metric_series = self._get_metric_from_sources(analysis_dict, v, metric_name)  # [same unit as metric_name]
                     
                     if survivor_per_at_t:
-                        lifetime = self._get_metric_from_sources(analysis_dict, v, 'lifetime')
+                        lifetime = self._get_metric_from_sources(analysis_dict, v, 'lifetime')  # [yr]
                     
                     if time_series is None or metric_series is None:
                         continue
@@ -4106,30 +3820,30 @@ class Plots:
                         if mask is not None:
                             mask = np.asarray(mask)
                             metric_series = [m for j, m in enumerate(metric_series) if mask[j]]
-                            time_series = [m for j, m in enumerate(time_series) if mask[j]]
+                            time_series = [m for j, m in enumerate(time_series) if mask[j]]  # [yr]
                             mask_sum += np.sum(mask)
                             if survivor_per_at_t:
-                                lifetime = [m for j, m in enumerate(lifetime) if mask[j]] 
+                                lifetime = [m for j, m in enumerate(lifetime) if mask[j]]  # [yr]
                     
                     times, metrics = self.process_timeseries_metric(
                         time_series=time_series, 
                         metric_series=metric_series,  
                         dt_fixed=dt_fixed
-                    )
+                    )  # [yr], [same unit as metric_name]
                     
                     if len(times) < 2 or len(metrics) < 2:
                         continue
                     
-                    all_times.extend(np.concatenate(times))
-                    all_metrics.extend(np.concatenate(metrics))
+                    all_times.extend(np.concatenate(times))  # [yr]
+                    all_metrics.extend(np.concatenate(metrics))  # [same unit as metric_name]
                     if survivor_per_at_t:
-                        all_lifetimes.extend(np.array(lifetime))
+                        all_lifetimes.extend(np.array(lifetime))  # [yr]
                 
                 # Calculate survivors
                 if survivor_per_at_t and len(all_lifetimes) > 0:
-                    all_lifetimes = np.array(all_lifetimes)
+                    all_lifetimes = np.array(all_lifetimes)  # [yr]
                     for t in survivor_per_at_t:
-                        survivors[t] = (np.sum(all_lifetimes > t) / len(all_lifetimes)) * 100
+                        survivors[t] = _survivor_percentage(all_lifetimes, t)
                 
                 all_survivors[metric_idx].append(survivors)
                 mask_sums[metric_idx].append(mask_sum)
@@ -4138,17 +3852,17 @@ class Plots:
                     continue
                 
                 # Create histogram
-                time_array = np.array(all_times)
-                metric_array = np.array(all_metrics)
+                time_array = np.array(all_times)  # [yr]
+                metric_array = np.array(all_metrics)  # [same unit as metric_name]
                 
-                time_range_used = time_range if time_range else (time_array.min(), time_array.max())
+                time_range_used = time_range if time_range else (time_array.min(), time_array.max())  # [yr]
                 metric_range_used = metric_range if metric_range else (metric_array.min(), metric_array.max())
                 
-                bin_width = dt_fixed
-                time_bins_array = np.arange(time_range_used[0], time_range_used[1] + bin_width, bin_width)
+                bin_width = dt_fixed  # [yr]
+                time_bins_array = np.arange(time_range_used[0], time_range_used[1] + bin_width, bin_width)  # [same unit as time_array]
                 
-                valid_mask = np.isfinite(time_array) & np.isfinite(metric_array) & (metric_array > 0)
-                time_array = time_array[valid_mask]
+                valid_mask = _finite_positive_pair(time_array, metric_array)
+                time_array = time_array[valid_mask]  # [yr]
                 metric_array = metric_array[valid_mask]
                 
                 h, xedges, yedges = np.histogram2d(
@@ -4187,7 +3901,7 @@ class Plots:
         # Plot all subplots
         first_pcm = None
         for analysis_idx in range(n_analyses):
-            zkey = zkey_values[analysis_idx] / const.M_sun.value if zkey_values[analysis_idx] is not None else None
+            zkey = kilograms_to_solar_masses(zkey_values[analysis_idx]) if zkey_values[analysis_idx] is not None else None  # [M_sun]
             
             for metric_idx in range(2):
                 # Calculate row index: analysis_idx * 2 + metric_idx
@@ -4300,32 +4014,17 @@ class Plots:
         return self.time_series_dicts
 
     @_themed_plot
-    def multiple_analysis_voxel_2dhistogram(self, metric_name, metric_ylabel, voxel_name, voxel_xlabel, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=[[['linear', 'log', 'log'], ['linear', 'log', 'log']], [['linear', 'log', 'log'], ['linear', 'log', 'log']]], v_key='All', global_ylim=True, normalize=False, normalize_annotation=False, annotate_bins=False, custom_voxel_bins=[[None, None], [None, None]], metric_range=None, voxel_range=[[None, None], [None, None]], v_lim=[None, None], voxel_bins=1000, metric_bins=1000, unit_change=[[[1, 1, 1], [1, 1, 1]], [[1, 1, 1], [1, 1, 1]]], metric_masks=None, use_existing_time_series=False, fig_size=None, save=True, save_as=None):
+    def multiple_analysis_voxel_2dhistogram(self, metric_name, metric_ylabel, voxel_name, voxel_xlabel, analysis_key='All', analysis_zkey='mC', scale=[[['linear', 'log', 'log'], ['linear', 'log', 'log']], [['linear', 'log', 'log'], ['linear', 'log', 'log']]], normalize=False, normalize_annotation=False, annotate_bins=False, custom_voxel_bins=[[None, None], [None, None]], metric_range=None, voxel_range=[[None, None], [None, None]], v_lim=[None, None], voxel_bins=1000, metric_bins=1000, unit_change=[[[1, 1, 1], [1, 1, 1]], [[1, 1, 1], [1, 1, 1]]], metric_masks=None, fig_size=None, save=True, save_as=None):
         """
         Plot 2D histogram of metric vs voxel parameter.
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
         
         # Get z-axis values (e.g., mC) for each analysis
-        zkey_values = []
-        norm_const_list = []
-        annotate_norm_list = []
         unique_voxel_list = []
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, vkey, analysis_zkey)
-            zkey_values.append(zkey)
-            for v in a.keys():
-                if 'V' in v:
-                    if normalize:
-                        normalization_const = self._get_metric_from_sources(a, v, normalize)
-                        norm_const_list.append(normalization_const)
-                    if annotate_bins and normalize_annotation:
-                        annotate_norm_const = self._get_metric_from_sources(a, v, normalize_annotation)
-                        annotate_norm_list.append(annotate_norm_const)
+        zkey_values, norm_const_list, annotate_norm_list = self._analysis_sampling_parameters(
+            analysis_list, analysis_zkey, normalize, annotate_bins=annotate_bins,
+            normalize_annotation=normalize_annotation)
         print(f'total samples: {sum(norm_const_list)}, total captures : {sum(annotate_norm_list)}')
         # Handle single voxel_name or list
         if isinstance(voxel_name, str):
@@ -4432,7 +4131,7 @@ class Plots:
                 metric_array = np.array(all_metrics)
                 
                 # Filter out invalid values
-                valid_mask = np.isfinite(voxel_array) & np.isfinite(metric_array) & (metric_array > 0)
+                valid_mask = _finite_positive_pair(voxel_array, metric_array)
                 voxel_array = voxel_array[valid_mask]
                 metric_array = metric_array[valid_mask]
                 
@@ -4454,7 +4153,7 @@ class Plots:
                 print(f'Axis {axis_idx}: Using voxel range {voxel_range_used} and metric range {metric_range_used}')
                 if custom_voxel_bins is not False:
                     unique_voxels = np.unique(np.sort(voxel_array))
-                    midpoints = (unique_voxels[:-1] + unique_voxels[1:]) / 2
+                    midpoints = bin_centers_from_edges(unique_voxels)
                     
                     # Create bin edges:
                     # - Left edge: extrapolate from first two midpoints
@@ -4560,17 +4259,17 @@ class Plots:
                 # Annotations
                 if annotate_bins:
                     if scale[row_idx][axis_idx][0] == 'log':
-                        x_centers = np.sqrt(xedges[:-1] * xedges[1:])
+                        x_centers = bin_centers_from_edges(xedges, geometric=True)
                     else:
-                        x_centers = (xedges[:-1] + xedges[1:]) / 2
+                        x_centers = bin_centers_from_edges(xedges)
                     if scale[row_idx][axis_idx][1] == 'log':
-                        y_centers = np.sqrt(yedges[:-1] * yedges[1:])
+                        y_centers = bin_centers_from_edges(yedges, geometric=True)
                     else:
-                        y_centers = (yedges[:-1] + yedges[1:]) / 2
+                        y_centers = bin_centers_from_edges(yedges)
                         
                     if normalize_annotation and annotate_norm_list:
 
-                        counts = counts / np.sum(annotate_norm_list) if np.sum(annotate_norm_list) != 0 else counts
+                        counts = normalize_by_sum(counts, reference=annotate_norm_list) if np.sum(annotate_norm_list) != 0 else counts
                         counts = counts * 1e2 # Scale to percentage
                     for i in range(len(x_centers)):
                         for j in range(len(y_centers)):
@@ -4623,7 +4322,7 @@ class Plots:
 
  
     @_themed_plot
-    def multiple_analysis_gaussian_kde(self, metric_name, metric_label, voxel_name, voxel_label, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=[[['linear', 'log', 'log'], ['linear', 'log', 'log']], [['linear', 'log', 'log'], ['linear', 'log', 'log']]], v_key='All', global_ylim=True, normalize=False, range=None, v_lim=[None, None], voxel_bins=1000, metric_bins=1000, unit_change=[[[1, 1, 1], [1, 1, 1]], [[1, 1, 1], [1, 1, 1]]], metric_masks=None, use_existing_time_series=False, fig_size=None, save=True, save_as=None):
+    def multiple_analysis_gaussian_kde(self, metric_name, metric_label, voxel_name, voxel_label, analysis_key='All', analysis_zkey='mC', scale=[[['linear', 'log', 'log'], ['linear', 'log', 'log']], [['linear', 'log', 'log'], ['linear', 'log', 'log']]], normalize=False, range=None, unit_change=[[[1, 1, 1], [1, 1, 1]], [[1, 1, 1], [1, 1, 1]]], metric_masks=None, fig_size=None, save=True, save_as=None):
         """
         Plot 2D scatter of metric pairs vs voxel parameter (colored by voxel value).
         
@@ -4642,23 +4341,10 @@ class Plots:
         range : list structure
             [[[x_range, y_range, z_range], ...], ...] for each column and row
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
         
         # Get z-axis values (e.g., mC) for each analysis
-        zkey_values = []
-        norm_const_list = []
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, vkey, analysis_zkey)
-            zkey_values.append(zkey)
-            for v in a.keys():
-                if 'V' in v:
-                    if normalize:
-                        normalization_const = self._get_metric_from_sources(a, v, normalize)
-                        norm_const_list.append(normalization_const)
+        zkey_values, norm_const_list, _ = self._analysis_sampling_parameters(analysis_list, analysis_zkey, normalize)
 
         print(f'total samples: {sum(norm_const_list)}')
         
@@ -4695,7 +4381,6 @@ class Plots:
 
         cmap = plt.get_cmap('plasma')
         cmap = cmap.with_extremes(bad=cmap(0))
-        markers = ['o', 'X', 'D', '^', 'v', '<', '>', 'P', 's']
 
         # Iterate over columns (different voxel parameters)
         for col_idx, voxel_name_col in enumerate(voxel_name_list):
@@ -4799,7 +4484,7 @@ class Plots:
                 print(f"  Collected {len(all_x)} data points")
                 
                 if len(all_x) == 0:
-                    print(f"  No valid data")
+                    print("  No valid data")
                     axs[0, col_idx].text(0.5, 0.5, 'No Data', 
                                             transform=axs[0, col_idx].transAxes,
                                             ha='center', va='center')
@@ -4811,7 +4496,7 @@ class Plots:
                 z_array = np.array(all_z)
 
                 # Filter invalid values
-                valid_mask = np.isfinite(x_array) & np.isfinite(y_array) & np.isfinite(z_array) & (y_array > 0)
+                valid_mask = finite_values_mask(x_array, y_array, z_array) & (y_array > 0)
                 x_array = x_array[valid_mask]
                 y_array = y_array[valid_mask]
                 z_array = z_array[valid_mask]
@@ -4847,7 +4532,7 @@ class Plots:
                     origin='lower', cmap=cmap, aspect='auto', alpha=0.8,
                     norm=norm  # ✅ CHANGED: Use norm instead of vmin/vmax
                 )
-                sc = axs[0, col_idx].plot(x_array, y_array, 'k.', markersize=2, alpha=0.5)  # Overlay points for reference
+                axs[0, col_idx].plot(x_array, y_array, 'k.', markersize=2, alpha=0.5)  # Overlay points for reference
                 # Add colorbar (one per column)
                 if row_idx == 0:
                     cbar = fig.colorbar(gk, ax=axs[:, col_idx].ravel().tolist(), 
@@ -4867,7 +4552,7 @@ class Plots:
                 if scale_row[0] == 'log':
                     axs[0, col_idx].set_xscale('log')
 
-                print(f'  ✓ Finished subplot')
+                    print('  ✓ Finished subplot')
 
 
             if len(row_x_mins) > 0:
@@ -4916,14 +4601,11 @@ class Plots:
             print(f'\n✓ Saved: {figname}')
 
     @_themed_plot
-    def multiple_analysis_m_v_contour(self, metric_name, metric_ylabel, voxel_name, voxel_xlabel, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], scale=[[['linear', 'log', 'log'], ['linear', 'log', 'log']], [['linear', 'log', 'log'], ['linear', 'log', 'log']]], v_key='All', global_ylim=True, normalize=False, normalize_annotation=False, annotate_bins=False, custom_voxel_bins=[[None, None], [None, None]], metric_range=None, voxel_range=[[None, None], [None, None]], v_lim=[None, None], voxel_bins=1000, metric_bins=1000, unit_change=[[[1, 1, 1], [1, 1, 1]], [[1, 1, 1], [1, 1, 1]]], metric_masks=None, use_existing_time_series=False, fig_size=None, save=True, save_as=None):
+    def multiple_analysis_m_v_contour(self, metric_name, metric_ylabel, voxel_name, voxel_xlabel, analysis_key='All', scale=[[['linear', 'log', 'log'], ['linear', 'log', 'log']], [['linear', 'log', 'log'], ['linear', 'log', 'log']]], normalize=False, normalize_annotation=False, annotate_bins=False, custom_voxel_bins=[[None, None], [None, None]], metric_range=None, voxel_range=[[None, None], [None, None]], v_lim=[None, None], voxel_bins=1000, metric_bins=1000, unit_change=[[[1, 1, 1], [1, 1, 1]], [[1, 1, 1], [1, 1, 1]]], metric_masks=None, fig_size=None, save=True, save_as=None):
         """
         Plot contour of metric on mass and velocity grid parameter.
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
         
         # Get z-axis values (e.g., mC) for each analysis
         norm_const_list = []
@@ -4995,7 +4677,6 @@ class Plots:
                 print(f'after chosing axis {axis_idx}:', unit_change_axis, voxel_range_axis, voxel_name_axis, scale_axis)
                 # Collect data for this axis
                 all_voxel = []
-                all_metrics = []
                 Z = np.zeros(M.shape)
                 j = 0
                 for panel_idx, analysis_dict in enumerate(analysis_list):
@@ -5101,17 +4782,17 @@ class Plots:
                 # Annotations
                 if annotate_bins:
                     if scale[row_idx][axis_idx][0] == 'log':
-                        x_centers = np.sqrt(xedges[:-1] * xedges[1:])
+                        x_centers = bin_centers_from_edges(xedges, geometric=True)
                     else:
-                        x_centers = (xedges[:-1] + xedges[1:]) / 2
+                        x_centers = bin_centers_from_edges(xedges)
                     if scale[row_idx][axis_idx][1] == 'log':
-                        y_centers = np.sqrt(yedges[:-1] * yedges[1:])
+                        y_centers = bin_centers_from_edges(yedges, geometric=True)
                     else:
-                        y_centers = (yedges[:-1] + yedges[1:]) / 2
+                        y_centers = bin_centers_from_edges(yedges)
                         
                     if normalize_annotation and annotate_norm_list:
 
-                        counts = counts / np.sum(annotate_norm_list) if np.sum(annotate_norm_list) != 0 else counts
+                        counts = normalize_by_sum(counts, reference=annotate_norm_list) if np.sum(annotate_norm_list) != 0 else counts
                         counts = counts * 1e2 # Scale to percentage
                     for i in range(len(x_centers)):
                         for j in range(len(y_centers)):
@@ -5186,16 +4867,10 @@ class Plots:
             unit_change : list
                 [mC_unit, left_metric_unit, right_metric_unit]
             """
-            if analysis_key == 'All':
-                analysis_list = list(self.analysis_dicts.values())
-            elif isinstance(analysis_key, list):
-                analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+            analysis_list = self._select_analysis_dicts(analysis_key)
             
             # Get mC values for each analysis
-            zkey_values = []
-            for a in analysis_list:
-                zkey = self._get_metric_from_sources(a, v_key=None, metric_name=analysis_zkey)
-                zkey_values.append(zkey)
+            zkey_values, _ = self._analysis_parameters(analysis_list, analysis_zkey, False, by_velocity=False)
             
             # Create figure
             fig, ax1 = self._figure(figsize=fig_size if fig_size is not None else (7, 4))
@@ -5223,18 +4898,18 @@ class Plots:
                 data_right = []
                 
                 # Aggregate all v_inf data for this analysis
-                for v_key in analysis_dict.keys():
-                    if 'V' not in v_key:
+                for velocity_key in analysis_dict.keys():
+                    if 'V' not in velocity_key or (v_key != 'All' and velocity_key != v_key):
                         continue
                     
                     # LEFT AXIS metric
                     if metric_lists[0]:
                         for metric_name in metric_lists[0]:
-                            metric = self._get_metric_from_sources(analysis_dict, v_key, metric_name)
+                            metric = self._get_metric_from_sources(analysis_dict, velocity_key, metric_name)
                             
                             # Apply mask if provided
                             if metric_masks is not None and len(metric_masks) > 0 and metric_masks[0]:
-                                mask = self.resolve_mask(self.get_analysis(list(self.analysis_dicts.keys())[sorted_indices[analysis_idx]]), metric_masks[0][0], v_key)
+                                mask = self.resolve_mask(self.get_analysis(list(self.analysis_dicts.keys())[sorted_indices[analysis_idx]]), metric_masks[0][0], velocity_key)
                                 if mask is not None:
                                     mask = np.asarray(mask)
                                     metric = [m for j, m in enumerate(metric) if mask[j]]
@@ -5248,11 +4923,11 @@ class Plots:
                     # RIGHT AXIS metric
                     if metric_lists[1]:
                         for metric_name in metric_lists[1]:
-                            metric = self._get_metric_from_sources(analysis_dict, v_key, metric_name)
+                            metric = self._get_metric_from_sources(analysis_dict, velocity_key, metric_name)
                             
                             # Apply mask if provided
                             if metric_masks is not None and len(metric_masks) > 1 and metric_masks[1]:
-                                mask = self.resolve_mask(self.get_analysis(list(self.analysis_dicts.keys())[sorted_indices[analysis_idx]]), metric_masks[1][0], v_key)
+                                mask = self.resolve_mask(self.get_analysis(list(self.analysis_dicts.keys())[sorted_indices[analysis_idx]]), metric_masks[1][0], velocity_key)
                                 if mask is not None:
                                     mask = np.asarray(mask)
                                     metric = [m for j, m in enumerate(metric) if mask[j]]
@@ -5294,7 +4969,6 @@ class Plots:
                         vp_left[partname].set_linewidth(1.5)
                     else:
                         vp_left[partname].set_linewidth(1)
-                print(f"Means of left violins: {[vp_left['cmeans'].get_segments()[i][0][1] for i in range(len(vp_left['cmeans'].get_segments()))]}")
             
             # Right axis violins
             if all_violin_data_right and any(len(d) > 1 for d in all_violin_data_right):
@@ -5321,7 +4995,6 @@ class Plots:
                         vp_right[partname].set_linewidth(1.5)
                     else:
                         vp_right[partname].set_linewidth(1)
-            print(f"Means of right violins: {[vp_right['cmeans'].get_segments()[i][0][1] for i in range(len(vp_right['cmeans'].get_segments()))]}")
             # ✅ SET X-AXIS TICKS TO SHOW mC VALUES
             ax1.set_xticks(positions)
             mC_labels = [f'{plu.sci_notation_latex(mC)}' for mC in mC_positions]
@@ -5365,18 +5038,19 @@ class Plots:
                 ax1.set_ylim(ylim_left)
                 ax2.set_ylim(ylim_right)
             
-            # # ✅ LEGEND
-            # if metric_labels:
-            #     from matplotlib.patches import Rectangle
-            #     handles = []
-            #     labels = []
-            #     for label in metric_labels[0]:
-            #         handles.append(Rectangle((0, 0), 1, 1, facecolor=cmap(n), alpha=0.6))
-            #         labels.append(label)
-            #     for label in metric_labels[1]:
-            #         handles.append(Rectangle((0, 0), 1, 1, facecolor=cmap(n + m), alpha=0.6))
-            #         labels.append(label)
-            #     ax1.legend(handles, labels, frameon=False, fontsize=9, loc='upper left')
+            if metric_labels:
+                from matplotlib.patches import Patch
+
+                if metric_labels[0]:
+                    ax1.legend(
+                        handles=[Patch(facecolor=cmap(n), label=', '.join(metric_labels[0]))],
+                        frameon=False, fontsize=9, loc='upper left',
+                    )
+                if len(metric_labels) > 1 and metric_labels[1]:
+                    ax2.legend(
+                        handles=[Patch(facecolor=cmap(n + m), label=', '.join(metric_labels[1]))],
+                        frameon=False, fontsize=9, loc='upper right',
+                    )
             
             fig.subplots_adjust(left=0.12, right=0.88, top=0.95, bottom=0.15)
             
@@ -5387,7 +5061,7 @@ class Plots:
                 self._save_figure(fig, out, dpi=300, bbox_inches='tight')
 
     @_themed_plot
-    def multiple_analysis_metric_array_wrt_v_m_twinaxis_violin(self, metric_lists, metric_ylabels, metric_labels=None, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], v_key='All', scale=['log', 'log'], unit_change=[1, 1, 1], global_ylim=False, metric_masks=None, fig_size=None, save_as=None, save=True):
+    def multiple_analysis_metric_array_wrt_v_m_twinaxis_violin(self, metric_lists, metric_ylabels, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], v_key='All', scale=['log', 'log'], unit_change=[1, 1, 1], global_ylim=False, metric_masks=None, fig_size=None, save_as=None, save=True):
             """
             Plot array metrics as violin plots with twin y-axes.
             
@@ -5411,17 +5085,10 @@ class Plots:
             unit_change : list
                 [v_inf_unit, left_metric_unit, right_metric_unit]
             """
-            if analysis_key == 'All':
-                analysis_list = list(self.analysis_dicts.values())
-            elif isinstance(analysis_key, list):
-                analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+            analysis_list = self._select_analysis_dicts(analysis_key)
             
             # Get mC values for each analysis
-            zkey_values = []
-            for a in analysis_list:
-                vkey = list(a.keys())[0]
-                zkey = self._get_metric_from_sources(a, vkey, analysis_zkey)
-                zkey_values.append(zkey)
+            zkey_values, _ = self._analysis_parameters(analysis_list, analysis_zkey, False)
             
             # Sort by mC for consistent coloring
             sorted_indices = np.argsort(zkey_values)
@@ -5436,7 +5103,6 @@ class Plots:
             ax2 = ax1.twinx()
             
             cmap = plt.get_cmap('plasma', len(sorted_mC_values))
-            n, m = 3, 8
             
             # ✅ COLLECT DATA FOR EACH V_INF ACROSS ALL ANALYSES
             v_positions = np.arange(len(v_keys_all))
@@ -5510,7 +5176,6 @@ class Plots:
             
             # ✅ CREATE VIOLIN PLOTS FOR EACH V_INF
             for v_idx, v_key in enumerate(v_keys_all):
-                v_inf = self._get_metric_from_sources(sorted_analyses[0], v_key, 'v_inf')
                 v_pos_base = v_positions[v_idx]
                 
                 # Left axis violins (side-by-side at this v position)
@@ -5604,7 +5269,7 @@ class Plots:
             # ✅ LEGEND (mC values)
             from matplotlib.patches import Rectangle
             handles = [Rectangle((0, 0), 1, 1, facecolor=cmap(i), alpha=0.6) for i in range(len(sorted_mC_values))]
-            labels = [f'{analysis_zlabel[0]}={mC/const.M_sun.value:.1e} {analysis_zlabel[1]}' for mC in sorted_mC_values]
+            labels = [f'{analysis_zlabel[0]}={kilograms_to_solar_masses(mC):.1e} {analysis_zlabel[1]}' for mC in sorted_mC_values]
             ax1.legend(handles, labels, frameon=False, fontsize=9, loc='upper left', ncol=2)
             
             fig.subplots_adjust(left=0.12, right=0.88, top=0.95, bottom=0.15)
@@ -5617,7 +5282,7 @@ class Plots:
 
     
     @_themed_plot
-    def multiple_analysis_metric_array_wrt_twinxaxis_linehist(self, metric_lists, metric_xlabels, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], v_key='All', bins=[50, 50], bin_scale=['log', 'log'], metric_scale=['linear', 'linear'], unit_change=[1, 1, 1], global_ylim=False, metric_range=None, metric_masks=None, normalization=1,fig_size=None, save_as=None, save=True):
+    def multiple_analysis_metric_array_wrt_twinxaxis_linehist(self, metric_lists, metric_xlabels, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], v_key='All', bins=[50, 50], bin_scale=['log', 'log'], metric_scale=['linear', 'linear'], unit_change=[1, 1, 1], metric_range=None, metric_masks=None, normalization=1,fig_size=None, save_as=None, save=True):
         """
         Plot array metrics as line plots with twin x-axes, including histograms of combined v_inf distributions for each analysis represented with a different line.
         
@@ -5661,30 +5326,18 @@ class Plots:
         save : bool
             Whether to save the figure
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-            analysis_names = list(self.analysis_dicts.keys())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
-            analysis_names = [name for name in analysis_key if name in self.analysis_dicts]
+        selected = self._select_analysis_dicts(analysis_key, include_names=True)
+        if selected is not None:
+            analysis_list, analysis_names = selected
         # Get mC values for each analysis
-        zkey_values = []
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, None, analysis_zkey)
-            zkey_values.append(zkey)
-        
         # Sort by mC for consistent coloring
-        sorted_indices = np.argsort(zkey_values)
-        sorted_mC_values = [zkey_values[i] for i in sorted_indices]
-        sorted_analyses = [analysis_list[i] for i in sorted_indices]
+        sorted_indices, sorted_mC_values, sorted_analyses = self._sorted_analysis_values(analysis_list, analysis_zkey)
         
         # Create figure with twin axes
         fig, ax_bottom = self._figure(figsize=fig_size if fig_size is not None else (3.5, 3))
         ax_top = ax_bottom.twiny()  # Top x-axis (second metric) - shares y-axis with bottom
         
         cmap = plt.get_cmap('plasma', len(sorted_mC_values))
-        n, m = 3, 8
         
         # ✅ COLLECT ALL METRICS FOR EACH ANALYSIS ACROSS ALL V_INF
         # For each analysis, collect all metric values
@@ -5783,15 +5436,15 @@ class Plots:
         else:
             top_bins = np.linspace(0, 1, n_bins_top)
         
-        bottom_bin_centers = (bottom_bins[:-1] + bottom_bins[1:]) / 2
-        top_bin_centers = (top_bins[:-1] + top_bins[1:]) / 2
+        bottom_bin_centers = bin_centers_from_edges(bottom_bins)
+        top_bin_centers = bin_centers_from_edges(top_bins)
         
         # Plot histograms for each analysis
         for analysis_idx, analysis_dict in enumerate(sorted_analyses):
             # Bottom x-axis / right y-axis
             if len(all_metrics_bottom[analysis_idx]) > 0:
                 counts_bottom, _ = np.histogram(all_metrics_bottom[analysis_idx], bins=bottom_bins)
-                zkey = sorted_mC_values[analysis_idx] / const.M_sun.value
+                zkey = kilograms_to_solar_masses(sorted_mC_values[analysis_idx])  # [M_sun]
                 label = fr'{plu.sci_notation_latex(zkey)} {analysis_zlabel[1]}'
                 ax_bottom.plot(bottom_bin_centers, counts_bottom/normalization, marker='o', color=cmap(analysis_idx), 
                              label=label, linewidth=2, markersize=4, alpha=0.7)
@@ -5830,7 +5483,7 @@ class Plots:
         
 
     @_themed_plot
-    def multiple_analysis_metric_array_wrt_twinxaxis_stephist(self, metric_lists, metric_xlabels, labels=[None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], v_key='All', bins=[50, 50], bin_scale=['log', 'log'], metric_scale=['linear', 'linear'], unit_change=[1, 1, 1], global_ylim=False, metric_range=None, metric_masks=None, ticks=None, normalization=1, fig_size=None, save_as=None, save=True):
+    def multiple_analysis_metric_array_wrt_twinxaxis_stephist(self, metric_lists, metric_xlabels, labels=[None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], v_key='All', bins=[50, 50], bin_scale=['log', 'log'], metric_scale=['linear', 'linear'], unit_change=[1, 1, 1], metric_range=None, metric_masks=None, ticks=None, normalization=1, fig_size=None, save_as=None, save=True):
         """
         Plot array metrics as step histograms with twin x-axes, showing distributions for each analysis with different lines.
         
@@ -5878,24 +5531,16 @@ class Plots:
         save : bool
             Whether to save the figure
         """
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-            analysis_names = list(self.analysis_dicts.keys())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
-            analysis_names = [name for name in analysis_key if name in self.analysis_dicts]
+        selected = self._select_analysis_dicts(analysis_key, include_names=True)
+        if selected is not None:
+            analysis_list, analysis_names = selected
+
+        if not np.isfinite(normalization) or normalization <= 0:
+            raise ValueError("normalization must be finite and positive")
         
         # Get mC values for each analysis
-        zkey_values = []
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, None, analysis_zkey)
-            zkey_values.append(zkey)
-        
         # Sort by mC for consistent coloring
-        sorted_indices = np.argsort(zkey_values)
-        sorted_mC_values = [zkey_values[i] for i in sorted_indices]
-        sorted_analyses = [analysis_list[i] for i in sorted_indices]
+        sorted_indices, sorted_mC_values, sorted_analyses = self._sorted_analysis_values(analysis_list, analysis_zkey)
         
         # Create figure with twin axes
         fig, ax_bottom = self._figure(figsize=fig_size if fig_size is not None else (3.5, 3))
@@ -5903,7 +5548,6 @@ class Plots:
             ax_top = ax_bottom.twiny()  # Top x-axis (second metric) - shares y-axis with bottom
         
         
-        n, m = 3, 8
         pre_mask = [0, 0]
         post_mask = [0, 0]
         post_mask_per_analysis = []
@@ -5917,7 +5561,7 @@ class Plots:
         for analysis_idx, analysis_dict in enumerate(sorted_analyses):
             # Collect metrics for this analysis across all v_inf
             analysis_name = analysis_names[sorted_indices[analysis_idx]]
-            zkey = sorted_mC_values[analysis_idx] / const.M_sun.value
+            zkey = kilograms_to_solar_masses(sorted_mC_values[analysis_idx])  # [M_sun]
             post_mask_per_a = [0, 0]
             for v_key in analysis_dict.keys():
                 if 'V' not in v_key:
@@ -6029,15 +5673,12 @@ class Plots:
         else:
             top_bins = np.linspace(0, 1, n_bins_top)
         
-        bottom_bin_centers = (bottom_bins[:-1] + bottom_bins[1:]) / 2
-        top_bin_centers = (top_bins[:-1] + top_bins[1:]) / 2
-        
         # Plot step histograms for each analysis
         for analysis_idx, analysis_dict in enumerate(sorted_analyses):
             # Bottom x-axis
             if len(all_metrics_bottom[analysis_idx]) > 0:
                 # counts_bottom, _ = np.histogram(all_metrics_bottom[analysis_idx], bins=bottom_bins)
-                zkey = sorted_mC_values[analysis_idx] / const.M_sun.value
+                zkey = kilograms_to_solar_masses(sorted_mC_values[analysis_idx])  # [M_sun]
                 if labels[0] is None:
                     cmap = plt.get_cmap('plasma', len(sorted_mC_values)+2)
                     label = fr'{plu.sci_notation_latex(zkey)} {analysis_zlabel[1]}'
@@ -6061,25 +5702,19 @@ class Plots:
                     hatch = None
                     color =  cmap(8)
                 m = all_metrics_bottom[analysis_idx] 
-                # m = np.array(m)/ normalization
-                ax_bottom.hist(m, bins=bottom_bins, density=False, color=color,
+                ax_bottom.hist(m, bins=bottom_bins, weights=np.full(len(m), 1.0 / normalization), density=False, color=color,
                                label=label, linewidth=2, alpha=1, linestyle='-', rwidth=rwidth, align=align, histtype=histtype, facecolor=facecolor, edgecolor=edgecolor, hatch=hatch)
-                # ax_bottom.step(bottom_bin_centers, counts_bottom/normalization, where='mid', color=cmap(analysis_idx), 
-                #              label=label, linewidth=2, alpha=0.7)
             
             # Top x-axis
             if len(all_metrics_top[analysis_idx]) > 0:
                 # counts_top, _ = np.histogram(all_metrics_top[analysis_idx], bins=top_bins)
                 m = all_metrics_top[analysis_idx] 
-                # m = np.array(m)/ normalization
                 if labels[1] is not None:
                     label = labels[1]
                 else:                    
                     label = None
-                ax_top.hist(m, bins=top_bins, density=False, hatch='xxx', edgecolor= cmap(6), facecolor='none',
+                ax_top.hist(m, bins=top_bins, weights=np.full(len(m), 1.0 / normalization), density=False, hatch='xxx', edgecolor= cmap(6), facecolor='none',
                            label=label, linewidth=2, alpha=1)
-                # ax_top.step(top_bin_centers, counts_top/normalization, where='mid', color=cmap(analysis_idx), 
-                #            linewidth=2, alpha=0.7, linestyle=':')
         
 
 
@@ -6101,7 +5736,8 @@ class Plots:
         if metric_lists[1]:  # Only set top x-axis label if second metric is provided
             ax_top.set_xlabel(f'{metric_xlabels[1]}', fontsize=11)
             ax_top.set_xlim(top_bins[0], top_bins[-1])
-            ax_top.legend(fontsize=8, ncol=3, loc='upper right', labelspacing=0.05, columnspacing=0.5, handletextpad=0.3, borderpad=0.3, handlelength=0.7, frameon=False, bbox_to_anchor=(0.99, 0.9))
+            if labels[1] is not None:
+                ax_top.legend(fontsize=8, ncol=3, loc='upper right', labelspacing=0.05, columnspacing=0.5, handletextpad=0.3, borderpad=0.3, handlelength=0.7, frameon=False, bbox_to_anchor=(0.99, 0.9))
             ax_top.set_xticks(top_bins, [f'{b:.0f}' for b in top_bins], ha='center', rotation=30)
         if ticks is not None:
             if ticks[1] is not None:
@@ -6110,9 +5746,17 @@ class Plots:
         # Legend
         print(f"Pre-mask first mask: {pre_mask[0]}, second mask: {pre_mask[1]}")
         print(f"Post-mask first mask: {post_mask[0]}, second mask: {post_mask[1]}")
-        print(f"Percentage within the first mask: {post_mask[0]/pre_mask[0]*100:.2f}%, second mask: {post_mask[1]/pre_mask[1]*100}%")
+        percentages = [
+            f'{post / pre * 100:.2f}%' if pre else 'not available'
+            for post, pre in zip(post_mask, pre_mask)
+        ]
+        print(f"Percentage within the first mask: {percentages[0]}, second mask: {percentages[1]}")
         print(f"Number of data points above q limit: {above_q_lim}")
-        print(f"Post-mask data points per analysis: {[f'{pm[1]/pm[0]*100}%' for pm in post_mask_per_analysis]}")
+        analysis_percentages = [
+            f'{pm[1] / pm[0] * 100:.2f}%' if pm[0] else 'not available'
+            for pm in post_mask_per_analysis
+        ]
+        print(f"Post-mask data points per analysis: {analysis_percentages}")
         if save:
             metric_bottom_name = metric_lists[0][0] if isinstance(metric_lists[0], list) else metric_lists[0]
             metric_top_name = metric_lists[1][0] if isinstance(metric_lists[1], list) else metric_lists[1]
@@ -6123,118 +5767,80 @@ class Plots:
 
     
     @_themed_plot
-    def multiple_analysis_contour_plot(self, analysis_key='All', x_metric='semi_major_axes', y_metric='eccentricities', x_ylabel='Semi-Major Axis [AU]', y_ylabel='Eccentricity', v_key='All', x_bins=50, y_bins=50, x_range=None, y_range=None, fig_size=None, save=True): 
+    def multiple_analysis_contour_plot(self, analysis_key='All', x_metric='semi_major_axes', y_metric='eccentricities', x_ylabel='Semi-Major Axis [AU]', y_ylabel='Eccentricity', x_bins=50, y_bins=50, x_range=None, y_range=None, fig_size=None, save=True):
         """
         Plot contour plot of two metrics for multiple analyses.
         """
         if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
+            analysis_names = list(self.analysis_dicts)
         elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
-        
-        # Get z-axis values (e.g., mC) for each analysis
-        zkey_values = []
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, vkey, analysis_zkey)
-            zkey_values.append(zkey)
-        
-        # Create multi-panel figure
-        nrows = 1
-        ncols = 1
-        fig, axs = self._figure(figsize=fig_size if fig_size is not None else (7, 1.5*nrows), nrows=nrows, ncols=ncols, sharex=True)
-        
-        # Make axs iterable even if single subplot
-        if nrows == 1:
-            axs = [axs]
-        
-        cmap = plt.get_cmap('plasma', 15)
-        n, m = 3, 8
+            analysis_names = [name for name in analysis_key if name in self.analysis_dicts]
+        else:
+            raise ValueError("analysis_key must be 'All' or a list of analysis names")
 
-        for metric_idx, metric_name in enumerate(metric_list):
-            datadict = {}
-            # Process each analysis
-            for panel_idx, analysis_dict in enumerate(analysis_list):
-                zkey = zkey_values[panel_idx]
-                
-                # Get analysis object for mask resolution
-                analysis_name = list(self.analysis_dicts.keys())[list(self.analysis_dicts.values()).index(analysis_dict)]
-                analysis = self.get_analysis(analysis_name)
-                
-                # Collect data for each v_inf
-                for v in analysis_dict.keys():
-                    if 'V' not in v:
-                        continue
+        figure, axis = self._figure(figsize=fig_size or (7, 5))
+        colors = plt.get_cmap('plasma', max(len(analysis_names), 1))
+        legend_handles = []
 
-                    entry = analysis_dict[v]
-                    mc = entry.get('mc')
-                    if mc is None or (entry['n_captured'] == 0 and self.zero_capture_excluded):
-                        continue
-                    v_inf = mc['v_inf']
+        def as_values(value):
+            if isinstance(value, (list, tuple)):
+                arrays = [np.asarray(part, dtype=float).reshape(-1) for part in value]
+                return np.concatenate(arrays) if arrays else np.array([], dtype=float)
+            return np.asarray(value, dtype=float).reshape(-1)
 
-                    if v not in datadict.keys():
-                        datadict[v] = {'v_inf': v_inf*unit_change[0], 'data': []}
-                    
-                    metric = self._get_metric_from_sources(analysis_dict, v, metric_name)
-                    
-                    # Apply mask if provided
-                    if metric_masks is not None and metric_masks[axis_idx]:
-                        metric_mask = metric_masks[axis_idx][metric_idx] if metric_idx < len(metric_masks[axis_idx]) else None
-                        if metric_mask is not None:
-                            mask = self.resolve_mask(analysis, metric_mask, v)
-                            if mask is not None:
-                                mask = np.asarray(mask)
-                                print(f"Panel {panel_idx}, axis {axis_idx}: Applying mask for '{metric_name}' at v={v}, sum={np.sum(mask)}")
-                                metric = [m for j, m in enumerate(metric) if mask[j]]
-                    
-                    # Process array metrics
-                    if isinstance(metric, (list, tuple, np.ndarray)):
-                        # Flatten and extract valid values
-                        # Trim m from two ends to avoid initial or final outliers
-                        if len(metric) > 2:
-                            metric = metric[1:-1]
-                        if len(metric) == 0:
-                            continue
-                        metric = [m*unit_change[1+axis_idx] for m in metric]
-                        datadict[v]['data'].extend(metric)
-                    else:
-                        continue
-                
-                    if len(datadict[v]['data']) == 0:
-                        print(f"v {v}, panel {panel_idx}, axis {axis_idx}: No array data for '{metric_name}'")
-                        continue
-                
-            # Sort by v_inf
-            v_array = np.asarray([datadict[v]['v_inf'] for v in datadict])
-            datasets = [datadict[v]['data'] for v in datadict]
-            order = np.argsort(v_array)
-            pos = v_array[order]
-            data_sorted = [datasets[i] for i in order]
-        # Create 2D histogram
-        h, xedges, yedges = np.histogram2d(
-            x_array, y_array,
-            bins=[x_bins, y_bins],
-            range=[x_range, y_range]
-        )
-        pcm = ax.contourf(
-            xedges[:-1], yedges[:-1], h.T,
-            levels=20,
-            cmap='viridis',
-            norm="log"
-        )
-        fig.colorbar(pcm, ax=ax, label='Counts')
+        for index, name in enumerate(analysis_names):
+            analysis_dict = self.analysis_dicts[name]
+            x_values = []
+            y_values = []
+            for velocity_key, entry in analysis_dict.items():
+                if not isinstance(velocity_key, str) or not velocity_key.startswith('V'):
+                    continue
+                if entry.get('mc') is None or (entry.get('n_captured', 0) == 0 and self.zero_capture_excluded):
+                    continue
+                x_metric_values = as_values(self._get_metric_from_sources(analysis_dict, velocity_key, x_metric))
+                y_metric_values = as_values(self._get_metric_from_sources(analysis_dict, velocity_key, y_metric))
+                pair_count = min(x_metric_values.size, y_metric_values.size)
+                if pair_count:
+                    x_values.extend(x_metric_values[:pair_count])
+                    y_values.extend(y_metric_values[:pair_count])
 
-        ax.set_xlabel(x_ylabel)
-        ax.set_ylabel(y_ylabel)
+            x_array = np.asarray(x_values)
+            y_array = np.asarray(y_values)
+            valid = finite_pair_mask(x_array, y_array)
+            x_array = x_array[valid]
+            y_array = y_array[valid]
+            if not x_array.size:
+                continue
 
+            counts, x_edges, y_edges = np.histogram2d(
+                x_array, y_array, bins=[x_bins, y_bins], range=[x_range, y_range]
+            )
+            if not counts.any():
+                continue
+            levels = np.arange(0.5, counts.max() + 1.5, 1)
+            axis.contourf(
+                bin_centers_from_edges(x_edges),
+                bin_centers_from_edges(y_edges),
+                counts.T,
+                levels=levels,
+                colors=[colors(index)],
+                alpha=0.45,
+            )
+            legend_handles.append(Patch(facecolor=colors(index), alpha=0.45, label=name))
+
+        axis.set_xlabel(x_ylabel)
+        axis.set_ylabel(y_ylabel)
+        if legend_handles:
+            axis.legend(handles=legend_handles, frameon=False)
         if save:
-            figname = f'multiple_analysis_{x_metric}_vs_{y_metric}_contour.png'
-            out = os.path.join(self.plots_dir, figname)
-            fig.tight_layout()
-            self._save_figure(fig, out, dpi=300)
+            output_name = f'multiple_analysis_{x_metric}_vs_{y_metric}_contour.png'
+            output = os.path.join(self.plots_dir, output_name)
+            figure.tight_layout()
+            self._save_figure(figure, output, dpi=300)
+        return figure
 
     @_themed_plot
-    def plot_kde(self, metric_lists, metric_labels, labels=[None, None], analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], v_key='All', bins=[50, 50], bin_scale=['log', 'log'], metric_scale=['linear', 'linear'], global_ylim=False, metric_range=None, metric_masks=None,  normalization=1, thresh=0.1, levels=10, bw_adjust=0.6, zorder=[1,1,1], alpha=[1,1,1], linewidth=[1,1,1], linestyle=['-', '--', ':'], cmaps=None, fig_size=(3.5, 3), fill=[True,True,True], unit_change=(1, 1), reverse_axes=None, scale=('linear', 'linear'), ticks=None, ranges=None,  cut=3.0, extra_scatters=None,extra_fills=None, legend_position=None, legend_title=None, save=False, save_as=None, ax=None, fontsize=None):
+    def plot_kde(self, metric_lists, metric_labels, analysis_key='All', analysis_zkey='mC', analysis_zlabel=[r'M$_{PBH}$', r'M$_{\odot}$'], v_key='All', metric_masks=None, thresh=0.1, levels=10, bw_adjust=0.6, zorder=[1,1,1], alpha=[1,1,1], linewidth=[1,1,1], linestyle=['-', '--', ':'], cmaps=None, fig_size=(3.5, 3), fill=[True,True,True], unit_change=(1, 1), reverse_axes=None, scale=('linear', 'linear'), ticks=None, ranges=None, cut=3.0, extra_scatters=None,extra_fills=None, legend_position=None, legend_title=None, save=False, save_as=None, ax=None, fontsize=None):
         """
         Plot KDEs for multiple analyses with twin axes, showing distributions for each analysis with different lines.
         - Top X-axis: metric_lists[0] (e.g., semi-major axis)
@@ -6291,33 +5897,23 @@ class Plots:
             Existing matplotlib axis to plot on. If None, a new figure and axis will be created.
         """
         
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-            analysis_names = list(self.analysis_dicts.keys())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
-            analysis_names = [name for name in analysis_key if name in self.analysis_dicts]
+        selected = self._select_analysis_dicts(analysis_key, include_names=True)
+        if selected is not None:
+            analysis_list, analysis_names = selected
         
         # Get mC values for each analysis
-        zkey_values = []
-        for a in analysis_list:
-            vkey = list(a.keys())[0]
-            zkey = self._get_metric_from_sources(a, None, analysis_zkey)
-            zkey_values.append(zkey)
-        
         # Sort by mC for consistent coloring
-        sorted_indices = np.argsort(zkey_values)
-        sorted_mC_values = [zkey_values[i] for i in sorted_indices]
-        sorted_analyses = [analysis_list[i] for i in sorted_indices]
+        sorted_indices, sorted_mC_values, sorted_analyses = self._sorted_analysis_values(analysis_list, analysis_zkey)
 
-        pre_mask = np.zeros(len(metric_masks[0]))
+        mask_count = len(metric_masks[0]) if metric_masks is not None and metric_masks[0] else 0
+        pre_mask = np.zeros(mask_count)
         post_mask = np.zeros(len(pre_mask))
         metric_x, metric_y = [[] for _ in (analysis_list)], [[] for _ in (analysis_list)]
         metrics = [metric_x, metric_y]
         for analysis_idx, analysis_dict in enumerate(sorted_analyses):
             # Collect metrics for this analysis across all v_inf
             analysis_name = analysis_names[sorted_indices[analysis_idx]]
-            zkey = sorted_mC_values[analysis_idx] / const.M_sun.value
+            zkey = kilograms_to_solar_masses(sorted_mC_values[analysis_idx])  # [M_sun]
             post_mask_per_a = [0, 0]
             
             print(f"\nProcessing analysis {analysis_name} with zkey {zkey:.3e} {analysis_zlabel[1]}")
@@ -6374,27 +5970,15 @@ class Plots:
 
         # metrics = [[m] for m in metrics]
         for metric_x, metric_y, cc in zip(metrics[0], metrics[1], ccs):
-            def process_metric(m, unit_factor):
-                if isinstance(m, (list, tuple)):
-                    if len(m) > 2:
-                        m = m[1:-1]
-                    if len(m) == 0:
-                        return []
-                    return [float(mm * unit_factor) for mm in m if np.size(mm) > 0]
-                elif isinstance(m, np.ndarray) and m.ndim > 0:
-                    return (m.flatten() * unit_factor).tolist()
-                else:
-                    return [float(m * unit_factor)]
-            
-            data_x = process_metric(metric_x, unit_change[0])
-            data_y = process_metric(metric_y, unit_change[1])
+            data_x = _flatten_metric_values(metric_x, unit_change[0])
+            data_y = _flatten_metric_values(metric_y, unit_change[1])
             print(f"Original data points in x: {len(data_x)}")
             print(f"Original data points in y: {len(data_y)}")
             x_array = np.array(data_x)
             y_array = np.array(data_y)
 
             # Filter invalid
-            valid_mask = np.isfinite(x_array) & np.isfinite(y_array)
+            valid_mask = finite_pair_mask(x_array, y_array)
             x_array = x_array[valid_mask]
             y_array = y_array[valid_mask]
             
@@ -6434,7 +6018,6 @@ class Plots:
                 y_array = y_array[y_mask & x_mask]
 
             df = pd.DataFrame({metric_labels[0]: x_array, metric_labels[1]: y_array})
-            within_percentage = np.sum([x_mask & y_mask]) / len(x_mask) * 100 if ranges is not None and ranges[0] is not None else 100
             # ============ GAUSSIAN KDE ============
             # KDE parameters
             kde_kw = dict(
@@ -6459,14 +6042,14 @@ class Plots:
                 Patch(facecolor=my_cmap(0.8) if fill[i] else 'none', edgecolor=my_cmap(0.8),linestyle=linestyle[i], linewidth=2.5)
             )
             kde_legend_labels.append(
-                fr'{analysis_zlabel[0]}={plu.sci_notation_latex(sorted_mC_values[i] / const.M_sun.value)} {analysis_zlabel[1]}'
+                fr'{analysis_zlabel[0]}={plu.sci_notation_latex(kilograms_to_solar_masses(sorted_mC_values[i]))} {analysis_zlabel[1]}'
             )
                 
-            axs.set_ylabel(f'')
-            axs.set_xlabel(f'')
+            axs.set_ylabel('')
+            axs.set_xlabel('')
             kde = gaussian_kde(np.vstack([x_array, y_array]), bw_method='scott')
             kde.set_bandwidth(kde.factor * kde_kw['bw_adjust'])  # ← Match your bw_adjust=0.7
-            density = kde(np.vstack([x_array, y_array]))
+            density = kde(np.vstack([x_array, y_array]))  # [1/(x unit * y unit)]
             threshold = kde_kw['thresh'] * density.max()
             print(f"  {np.sum(density < threshold)} outliers detected")
             mask_outliers = density < threshold
@@ -6571,7 +6154,7 @@ class Plots:
                     print(f"  Fill {fill_idx}: x_fill={x_fill}, y2_fill={y2_fill}")
                     
                     if len(x_fill) == 0:
-                        print(f"    → Skipped (empty data)")
+                        print("    → Skipped (empty data)")
                         continue
                     
                     # If no y2, assume vertical fill at this x position
@@ -6585,7 +6168,7 @@ class Plots:
                                 label=fill_region.get("label", None) if fill_idx == 0 else None)
                     else:
                         # Between two curves
-                        print(f"    → Drawing fill_between")
+                        print("    → Drawing fill_between")
                         axs.fill_between(x_fill, y1_fill, y2_fill,
                                         color=fill_region.get("color", "gray"),
                                         alpha=fill_region.get("alpha", 0.3),
@@ -6619,7 +6202,7 @@ class Plots:
         if legend_position is not None:
             existing_legend = axs.get_legend()
             if kde_legend_handles:
-                kde_legend = axs.legend(
+                axs.legend(
                     kde_legend_handles,
                     kde_legend_labels,
                     frameon=False,
@@ -6652,8 +6235,14 @@ class Plots:
             return None
         if callable(spec):
             return np.asarray(spec(analysis, v_key))
-        if isinstance(spec, (list, tuple, np.ndarray)) and (len(spec) == len(catalog[v_key]['rebound'])):
-            return np.asarray(spec)
+        if isinstance(spec, (list, tuple, np.ndarray)):
+            rebound_entries = analysis._rebound_entries(v_key)
+            mask = np.asarray(spec)
+            if mask.shape != (len(rebound_entries),):
+                raise ValueError(
+                    f"Mask for {v_key} must have shape ({len(rebound_entries)},), got {mask.shape}"
+                )
+            return mask
         if isinstance(spec, dict):
             t = spec.get("type")
             if t == "flag_contains":
@@ -6675,14 +6264,14 @@ class Plots:
 
         if v_key is None:
             if sp is not None and isinstance(metric_name, list) and metric_name[0] in sp:
-                    print(f'✓ Found list metric "{metric_name[0]}" in analysis_dict')
-                    value = sp[metric_name[0]]
-                    for mn in metric_name[1:]:
-                        value = value[mn] if mn in value else None
-                    return value
+                print(f'✓ Found list metric "{metric_name[0]}" in analysis_dict')
+                value = sp[metric_name[0]]
+                for mn in metric_name[1:]:
+                    value = value[mn] if mn in value else None
+                return value
             if sp is not None and metric_name in sp:
                 value = sp[metric_name]
-                print(f'✓ Found in analysis_dict')
+                print('✓ Found in analysis_dict')
                 return value
         an_entry = sp[v_key]
         mc = an_entry.get('mc')
@@ -6694,7 +6283,7 @@ class Plots:
         # 0) Direct entry check
         if metric_name in an_entry:
             value = an_entry[metric_name]
-            print(f'✓ Found in an_entry')
+            print('✓ Found in an_entry')
             return value
 
         # 1) Rebound entries (returns list of arrays)
@@ -6718,18 +6307,18 @@ class Plots:
         # 3) Occurrences
         if oc is not None and metric_name in oc:
             value = oc[metric_name]
-            print(f'✓ Found in occurrences')
+            print('✓ Found in occurrences')
             return value
         
         # 4) Termination counts
         if tc is not None and metric_name in tc:
             value = tc[metric_name]
-            print(f'✓ Found in termination_counts')
+            print('✓ Found in termination_counts')
             return value
         # 5) Sampled MC
         if smc is not None and metric_name in smc:
             value = smc[metric_name]
-            print(f'✓ Found in sampled_mc')
+            print('✓ Found in sampled_mc')
             return value
 
 
@@ -6756,18 +6345,15 @@ class Plots:
 
         time_series_dict = {}
         time_series_dict[metric_name] = {}
-        if analysis_key == 'All':
-            analysis_list = list(self.analysis_dicts.values())
-        elif isinstance(analysis_key, list):
-            analysis_list = [self.analysis_dicts[name] for name in analysis_key if name in self.analysis_dicts]
+        analysis_list = self._select_analysis_dicts(analysis_key)
         
 
         # Process each analysis
         for panel_idx, analysis_dict in enumerate(analysis_list):
             
             # Collect all time series data for this analysis
-            all_times = []
-            all_metrics = []    
+            all_times = []  # [caller-selected time unit]
+            all_metrics = []  # [caller-selected metric unit]
     
             for v in analysis_dict.keys():
                 if 'V' not in v:
@@ -6779,25 +6365,25 @@ class Plots:
                     continue
                 
                 # Get time series arrays
-                time_series = self._get_metric_from_sources(analysis_dict, v, 'times')
-                metric_series = self._get_metric_from_sources(analysis_dict, v, metric_name)
+                time_series = self._get_metric_from_sources(analysis_dict, v, 'times')  # [yr]
+                metric_series = self._get_metric_from_sources(analysis_dict, v, metric_name)  # [same unit as metric_name]
                 
                 if time_series is None or metric_series is None:
                     continue
                 
                 # Process each system's time series
-                for times, metrics in zip(time_series, metric_series):
+                for times, metrics in zip(time_series, metric_series):  # [yr] times, [same unit as metric_series] metrics
                     if times is None or metrics is None:
                         continue
                     if len(times) == 0 or len(metrics) == 0:
                         continue
                     
                     # Flatten arrays
-                    times_flat = np.asarray(times).flatten()
-                    metrics_flat = np.asarray(metrics).flatten()
+                    times_flat = np.asarray(times).flatten()  # [yr]
+                    metrics_flat = np.asarray(metrics).flatten()  # [same unit as metric_series]
 
                     metrics_flat = metrics_flat * unit_change[1]
-                    times_flat = times_flat * unit_change[0]
+                    times_flat = times_flat * unit_change[0]  # [caller-selected time unit]
                     
                     # Ensure same length
                     min_len = min(len(times_flat), len(metrics_flat))
@@ -6809,16 +6395,14 @@ class Plots:
             
             if len(all_times) == 0:
                 print(f"Panel {panel_idx}: No data for '{metric_name}'")
-                ax.text(0.5, 0.5, 'No Data', transform=ax.transAxes, 
-                    ha='center', va='center', fontsize=12)
                 continue
             
             # Convert to arrays
-            time_array = np.array(all_times)
-            metric_array = np.array(all_metrics)
+            time_array = np.array(all_times)  # [caller-selected time unit]
+            metric_array = np.array(all_metrics)  # [caller-selected metric unit]
             print(f"Panel {panel_idx}: Collected {len(time_array)} data points for '{metric_name}'")
 
-            time_series_dict[metric_name][panel_idx] = (time_array, metric_array)
+            time_series_dict[metric_name][panel_idx] = (time_array, metric_array)  # [caller-selected time and metric units]
 
         self.time_series_dicts = time_series_dict
 
@@ -6840,7 +6424,7 @@ class Plots:
             self.time_series_dicts = {}
             print("Cleared all cached data")
 
-    def process_timeseries_metric(self, time_series, metric_series, dt_fixed=100):
+    def process_timeseries_metric(self, time_series, metric_series, dt_fixed=100):  # dt_fixed [yr]
         """
         Resample time series to a fixed time step using interpolation.
         
@@ -6861,18 +6445,18 @@ class Plots:
         """
         from scipy.interpolate import interp1d
         
-        all_times = []
-        all_metrics = []
+        all_times = []  # [yr]
+        all_metrics = []  # [same unit as metric_series]
         # dic = {}
-        for times, metrics in zip(time_series, metric_series):
+        for times, metrics in zip(time_series, metric_series):  # [yr] times, [same unit as metric_series] metrics
             if times is None or metrics is None:
                 continue
             if len(times) == 0 or len(metrics) == 0:
                 continue
 
             # Flatten arrays and apply unit conversion
-            times_flat = np.asarray(times).flatten() 
-            metrics_flat = np.asarray(metrics).flatten() 
+            times_flat = np.asarray(times).flatten()  # [yr]
+            metrics_flat = np.asarray(metrics).flatten()  # [same unit as metrics]
 
             if len(times_flat) < 2:  # Need at least 2 points to interpolate
                 continue
@@ -6882,11 +6466,11 @@ class Plots:
             if min_len == 0:
                 continue
 
-            t_min = times_flat[0]
-            t_max = times_flat[-1]
+            t_min = times_flat[0]  # [yr]
+            t_max = times_flat[-1]  # [yr]
             
             # Generate new time grid
-            t_uniform = np.arange(t_min, t_max, dt_fixed)
+            t_uniform = np.arange(t_min, t_max, dt_fixed)  # [yr]
             if len(t_uniform) < 2:
                 # Time series too short for resampling
                 all_times.append(times_flat)
@@ -6899,7 +6483,7 @@ class Plots:
                                 bounds_error=False, 
                                 fill_value='extrapolate')
                 
-                metric_uniform = f_interp(t_uniform)
+                metric_uniform = f_interp(t_uniform)  # [same unit as metrics_flat]
 
                 all_times.append(t_uniform)
                 all_metrics.append(metric_uniform)     

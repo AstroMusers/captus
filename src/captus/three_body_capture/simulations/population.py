@@ -1,24 +1,7 @@
 import numpy as np
-from scipy.optimize import brentq
-import matplotlib.pyplot as plt
-from astropy import constants as const
-from astropy import units as u
-from captus.three_body_capture.simulations.rebound import OrbitalSimulation
-from numpy.random import SeedSequence, Generator, PCG64
-import captus.utils.calculations as calc
-import multiprocessing
-import datetime
-from numpy.random import SeedSequence, Generator, PCG64
-import captus.three_body_capture.simulations.montecarlo as MCi
 import captus.three_body_capture.configurations.configuration as conf
 import captus.three_body_capture.analysis.analysis as anl
-import captus.three_body_capture.plotting.plotting as pl
-import captus.utils.misc as misc 
-import captus.utils.plotting_utils as pu
-import datetime as dt
-import os
-import pandas as pd
-from astropy.cosmology import FlatLambdaCDM
+from tdpy.stellar import kilograms_to_solar_masses
 
 class PBHPopulation:
     def __init__(
@@ -78,7 +61,7 @@ class PBHPopulation:
         pop_dict = {}
         for i, mPBH in enumerate(self.mPBHs):
             seed = i + seed_start  # Just a way to get different seeds
-            name = f"{self.system_name}_s{seed}_Mpbh{mPBH/const.M_sun.value:.0e}{f'_{identifier}' if identifier else ''}"
+            name = f"{self.system_name}_s{seed}_Mpbh{kilograms_to_solar_masses(mPBH):.0e}{f'_{identifier}' if identifier else ''}"
             configuration = conf.Configuration(name=name, seed=seed, importance_sampling=True)
             configuration.set_system_param('mC', mPBH)  # Mass of light PBH
             configuration.set_simulation_param('sample_size', n_per_mPBH)  # Mass of light PBH
@@ -100,7 +83,7 @@ class PBHPopulation:
             configuration.print_configuration()
             pop_dict[name] = {'name': name, 'seed': seed, 'configuration': configuration}
 
-            print(f"Prepared configuration for mPBH = {mPBH / const.M_sun.value} solar masses.\n")
+            print(f"Prepared configuration for mPBH = {kilograms_to_solar_masses(mPBH)} solar masses.\n")
 
         return pop_dict
 
@@ -123,11 +106,11 @@ class PBHPopulation:
             name = p['name']
             print(f"Analyzing Monte Carlo results for configuration: {name}")
             analysis = anl.Analysis(name=configuration.name, configuration=configuration, load_rebound=False)
-            mc = analysis.get_mc_results()
+            analysis.get_mc_results()
             sampled_mc = analysis.get_sampled_mc_results()
             self.population_dict[name]['sampled_mc'] = sampled_mc
 
-    def analyze_population(self, r=8, time_averages=False, load='All', update=False, use_cached_data=True, conservative_results=True, print_validation=False):
+    def analyze_population(self, r=8, time_averages=False, load='All', update=False, use_cached_data=True, conservative_results=True, print_validation=False):  # [kpc] r
         """
         Analyze the entire population of PBHs after all simulations are complete.
 

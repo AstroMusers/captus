@@ -14,7 +14,9 @@ results come from the full encounter simulations.
 `paper_threebody_table.ipynb` plots selected 8 kpc entries from Table 2 for
 Sun-Jupiter and Beta Pictoris. We transcribe the paper's reported central values
 and 2-sigma uncertainties. Generating those estimates requires the separate
-120,000-system encounter archives.
+120,000-system encounter archives. The notebook also samples and integrates one
+seeded three-planet encounter with Captus and REBOUND to demonstrate the direct
+simulation API.
 
 `paper_gw_capture.ipynb` calculates capture cross-section and coalescence-time
 grids for a typical neutron star. Its 8-by-8 grid makes the trends quick to
@@ -22,21 +24,26 @@ inspect. Set `grid_size` to 100 to match the manuscript's resolution. With
 `PBHBOUNDS_PATH` set to the Captus-compatible PBHbounds checkout, the notebook
 also calculates the equilibrium-abundance grid.
 
-`paper_microlensing_pcat.py` uses MulensModel to generate matched single- and
-binary-lens light curves, then uses PCAT to compare their posterior model
-probabilities and sample the binary-lens parameters. The light curves are
-synthetic, and the event trajectory is fixed. A Roman detection yield would
-also require a target population and observing strategy. Install the optional
-dependencies from the Captus repository root with `python -m pip install -e '.[inference]'`. Run the short,
-121-epoch example with `python examples/paper_microlensing_pcat.py --smoke`.
-The default run uses a 72-day baseline at 15-minute cadence. Its JSON summary
-reports the relative Monte Carlo error for each log-evidence estimate, which
-describes numerical uncertainty in the importance-sampling calculation. For
-each posterior chain, it records the largest R-hat and smallest effective
-sample size across parameters. R-hat compares between-chain and within-chain
-spread, while effective sample size discounts correlated draws. PCAT's
-convergence flag uses finite values, R-hat at most 1.05, and effective sample
-size of at least 200 for every parameter.
+`paper_microlensing_pcat.ipynb` uses MulensModel to generate synthetic single-
+and binary-lens light curves, then fits the event time, impact parameter,
+Einstein time, source and blend fluxes, and binary companion parameters with
+PCAT. The binary prior is uniform in projected area over the stated annulus.
+Noise is heteroscedastic and independent across epochs, with a photon-noise term
+and systematic floor. These illustrative inputs are not a Roman instrument
+noise model. The paired scenarios share standardized noise draws, each scaled
+by its own uncertainty. The injected trajectory and companion generate the data
+and initialize the chains, but remain free within the broader prior bounds
+during both fits. Install the optional dependencies from the Captus repository
+root with `python -m pip install -e '.[inference]'`. The notebook defaults to a
+short, 121-epoch smoke test over 72 days, not the Roman cadence. Set
+`SMOKE_TEST = False` to use 15-minute sampling and longer chains. The saved JSON
+summary records the relative Monte Carlo error of each log-evidence estimate
+and, for every fitted parameter, R-hat and effective sample size. Do not
+interpret posterior model probabilities when the convergence flag is false or
+the evidence estimate has poor Monte Carlo precision. Even a converged synthetic
+comparison is not a Roman detection-yield forecast. A forecast requires a target
+population and observing strategy. This is a Captus functionality example, not
+a result from Saricaoglu and Daylan.
 
 From the paper directory, `python generate_paper.py --smoke` writes the
 Milky Way environment table, an 8-by-8 neutron-star GW-capture figure, the two
@@ -49,8 +56,7 @@ The exact three-body notebook workflow is available through the runner's
 explicit `--stages full-notebook` mode. It is excluded from the lightweight
 default because it can take days and write about 3 TB.
 
-Figures are written directly beneath Captus's ignored `visuals/` directory.
-The environment notebook is a prose/table walkthrough and does not write a
-figure. Posterior or intermediate data products belong in the ignored `data/`
-directory. Export a notebook from the repository root with
+The notebooks generate their figures directly beneath Captus's ignored
+`visuals/` directory. The environment notebook also prints the recalculated
+Table 1 values. Export a notebook from the repository root with
 `jupyter nbconvert --to html examples/paper_environment.ipynb`.

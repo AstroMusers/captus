@@ -28,10 +28,10 @@ def test_rodrigues_rotation_retains_zero_axis_rejection():
 
 def test_area_uniform_monte_carlo_cross_section_estimator():
     assert calc.annular_cross_section(1.0, 3.0) == pytest.approx(8.0 * np.pi)
-    area = calc.annular_cross_section(1.0 * u.m, 0.003 * u.km)
+    area = calc.annular_cross_section(1.0 * u.m, 0.003 * u.km)  # [m^2]
     assert area.to_value(u.m**2) == pytest.approx(8.0 * np.pi)
-    contribution, total = calc.capture_cross_section(b_mins=0.0, b_maxs=2e11, b_cap=1e11, n_sampled=10)
-    expected = np.pi * (2e11 * u.m).to_value(u.au)**2 / 10.0
+    contribution, total = calc.capture_cross_section(b_mins=0.0, b_maxs=2e11, n_sampled=10)  # [au^2]
+    expected = np.pi * (2e11 * u.m).to_value(u.au)**2 / 10.0  # [au^2]
     assert contribution.isscalar
     assert contribution.to_value(u.au**2) == pytest.approx(expected)
     assert total.to_value(u.au**2) == pytest.approx(expected)
@@ -43,18 +43,16 @@ def test_capture_estimate_and_error_preserve_trajectory_weights(confidence, z_sc
 
     minimum = np.array([0.2, 0.4, 0.6]) * 1e11  # [m]
     maximum = np.array([1.2, 1.7, 2.1]) * 1e11  # [m]
-    captured = np.array([0.7, 0.9, 1.5]) * 1e11  # [m]
     sample_count = 20
     minimum_au = (minimum * u.m).to_value(u.au)  # [au]
     maximum_au = (maximum * u.m).to_value(u.au)  # [au]
-    captured_au = (captured * u.m).to_value(u.au)  # [au]
     weights = np.pi * (maximum_au**2 - minimum_au**2)  # [au^2]
     expected = np.sum(weights) / sample_count  # [au^2]
     expected_error = np.sqrt((np.sum(weights**2) - np.sum(weights)**2 / sample_count)
                              / (sample_count * (sample_count - 1)))  # [au^2]
-    contributions, total = calc.capture_cross_section(minimum, maximum, captured, sample_count)
+    contributions, total = calc.capture_cross_section(minimum, maximum, sample_count)
     estimate, error, interval = calc.capture_cross_section_and_error(
-        captured, minimum, maximum, sample_count, conf=confidence,
+        minimum, maximum, sample_count, conf=confidence,
     )
     np.testing.assert_array_equal(contributions.to_value(u.au**2), weights / sample_count)
     assert total.to_value(u.au**2) == pytest.approx(expected, rel=1e-14)
@@ -65,9 +63,40 @@ def test_capture_estimate_and_error_preserve_trajectory_weights(confidence, z_sc
     np.testing.assert_allclose(interval, [expected - z_score * expected_error, expected + z_score * expected_error], rtol=1e-14)
 
 
+@pytest.mark.parametrize('shape', ['scalar', 'vector', 'empty'])
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_capture_uncertainty_reuses_sum_of_squares(shape, dtype, monkeypatch):
+    from unittest.mock import Mock
+    from tdpy.statistics import sum_of_squares
+
+    lower = np.array([0.2, 0.4, 0.6], dtype=dtype) * 1e11  # [m]
+    upper = np.array([1.2, 1.7, 2.1], dtype=dtype) * 1e11  # [m]
+    if shape == 'scalar':
+        lower, upper = lower[0], upper[0]
+    elif shape == 'empty':
+        lower, upper = lower[:0], upper[:0]
+    originals = np.array(lower, copy=True), np.array(upper, copy=True)
+    assert calc.sum_of_squares is sum_of_squares
+    monkeypatch.setattr(calc, 'sum_of_squares', lambda values: np.sum(values**2))
+    expected = calc.capture_cross_section_and_error(lower, upper, 20, conf=0.9)
+    shared = Mock(wraps=sum_of_squares)
+    monkeypatch.setattr(calc, 'sum_of_squares', shared)
+
+    actual = calc.capture_cross_section_and_error(lower, upper, 20, conf=0.9)
+
+    for result, reference in zip(actual, expected):
+        np.testing.assert_array_equal(result, reference)
+        assert type(result) is type(reference)
+    shared.assert_called_once()
+    np.testing.assert_array_equal(shared.call_args.args[0],
+                                  calc._capture_cross_section_contributions(lower, upper).to_value(u.au**2))
+    np.testing.assert_array_equal(lower, originals[0])
+    np.testing.assert_array_equal(upper, originals[1])
+
+
 def test_capture_estimate_retains_empty_capture_result():
-    contributions, total = calc.capture_cross_section([], [], [], 10)
-    estimate, error, interval = calc.capture_cross_section_and_error([], [], [], 10)
+    contributions, total = calc.capture_cross_section([], [], 10)
+    estimate, error, interval = calc.capture_cross_section_and_error([], [], 10)
     assert contributions.shape == (0,)
     assert total.to_value(u.au**2) == estimate == error == 0.0
     assert interval == (0.0, 0.0)
@@ -137,7 +166,12 @@ def test_initialization_sets_system(monkeypatch):
     assert sim.vEscape == 1.5
 
 
-def test_run_monte_carlo_simulation_builds_results(monkeypatch):
+@pytest.mark.parametrize('verbose', [False, True])
+def test_run_monte_carlo_simulation_builds_results(monkeypatch, capsys, verbose):
+    from unittest.mock import Mock
+    from astropy import constants
+    from tdpy.stellar import kilograms_to_solar_masses
+
     monkeypatch.setattr(mc_mod.calcs, "standard_gravitational_parameter", lambda a, b, approx=False: 10.0)
     monkeypatch.setattr(mc_mod.calcs, "v_esc", lambda mu, r: 1.5)
     monkeypatch.setattr(mc_mod.calcs, "r_close", lambda epsilon, muA, muB, aB, approx=False: 0.25)
@@ -163,8 +197,17 @@ def test_run_monte_carlo_simulation_builds_results(monkeypatch):
     monkeypatch.setattr(mc_mod.calcs, "capture_cross_section_MC", lambda *args, **kwargs: ValueWrapper(5.0))
     monkeypatch.setattr(mc_mod.MonteCarloSimulation, "_save_mc_results", lambda *args, **kwargs: None)
 
-    sim = MonteCarloSimulation(DummyConfiguration(), DummyRNG())
+    assert mc_mod.kilograms_to_solar_masses is kilograms_to_solar_masses
+    shared = Mock(wraps=kilograms_to_solar_masses)
+    monkeypatch.setattr(mc_mod, 'kilograms_to_solar_masses', shared)
+    sim = MonteCarloSimulation(DummyConfiguration(), DummyRNG(), verbose=verbose)
     sim.run_monte_carlo_simulation(1000.0)
+    output = capsys.readouterr().out
+    ratio = sim.mC / constants.M_sun.value
+    assert (f'mC {ratio} M_sun MC capture cross-section:' in output) is verbose
+    assert (f'mC {ratio} M_sun MC capture cross-section (dσ avg):' in output) is verbose
+    assert shared.call_count == 2
+    assert all(call.args == (sim.mC,) for call in shared.call_args_list)
 
     assert hasattr(sim, "mc_results")
     assert sim.mc_results["v_inf"] == 1000.0

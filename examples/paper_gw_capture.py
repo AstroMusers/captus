@@ -10,10 +10,11 @@ matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
-from astropy import constants as const
 from matplotlib.colors import LogNorm
 
 from captus.paths import get_visuals_path
+from tdpy.statistics import finite_positive_mask
+from tdpy.stellar import solar_masses_to_kilograms
 from tdpy.verbosity import print
 from tdpy.verbosity import print
 from captus.gw_capture.simulation import GWCapture
@@ -23,7 +24,7 @@ plt.rcParams["text.usetex"] = False
 
 def _plot_positive_grid(axis, masses_msun, velocities_kms, values, label):
     values = np.asarray(values, dtype=float)
-    valid = np.isfinite(values) & (values > 0)
+    valid = finite_positive_mask(values)
     if not np.any(valid):
         axis.text(0.5, 0.5, "No positive values", ha="center", va="center")
         return
@@ -63,22 +64,22 @@ def main() -> None:
     if args.grid_size < 2:
         parser.error("--grid-size must be at least 2")
 
-    masses_msun = np.logspace(-8, 2, args.grid_size)
-    velocities_kms = np.logspace(0, 3, args.grid_size)
+    masses_msun = np.logspace(-8, 2, args.grid_size)  # [M_sun]
+    velocities_kms = np.logspace(0, 3, args.grid_size)  # [km/s]
     model = GWCapture(
         {
             "name": "Typical_Neutron_Star",
-            "M_star": 1.4 * const.M_sun.value,  # [kg]
+            "M_star": solar_masses_to_kilograms(1.4),  # [kg]
             "R_star": 11e3,  # [m]
             "gridsize": args.grid_size,
-            "M_pbh_values": masses_msun * const.M_sun.value,  # [kg]
+            "M_pbh_values": solar_masses_to_kilograms(masses_msun),  # [kg]
             "v_inf_values": velocities_kms * 1e3,  # [m/s]
             "r": 8.0,  # [kpc]
         }
     )
 
-    cross_section = model.get_capture_cross_section()
-    coalescence_time = model.get_coalescence_time()
+    cross_section = model.get_capture_cross_section()  # [au^2]
+    coalescence_time = model.get_coalescence_time()  # [yr]
     grids = [cross_section, coalescence_time]
     titles = ["GW capture cross-section", "Post-capture lifetime"]
     labels = [r"$\sigma_{\rm cap}$ [AU$^2$]", "Coalescence time [yr]"]

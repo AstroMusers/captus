@@ -1,5 +1,3 @@
-import numpy as np
-
 import captus.three_body_capture.simulations.population as pop_mod
 from captus.three_body_capture.simulations.population import PBHPopulation
 
@@ -54,6 +52,25 @@ class DummyAnalysis:
 
     def get_combined_dictionary(self, *args, **kwargs):
         return self._combined
+
+
+def test_population_mass_names_and_messages_reuse_shared_conversion(monkeypatch, capsys):
+    from unittest.mock import Mock
+    from astropy import constants
+    from tdpy.stellar import kilograms_to_solar_masses
+
+    monkeypatch.setattr(pop_mod.conf, 'Configuration', DummyConfiguration)
+    assert pop_mod.kilograms_to_solar_masses is kilograms_to_solar_masses
+    shared = Mock(wraps=kilograms_to_solar_masses)
+    monkeypatch.setattr(pop_mod, 'kilograms_to_solar_masses', shared)
+    population = PBHPopulation('TestSystem', 1.e29, 1.e30, 2, 4, 10, 'id')
+    messages = capsys.readouterr().out
+    for index, mass in enumerate(population.mPBHs):
+        ratio = mass / constants.M_sun.value
+        name = f'TestSystem_s{index + 10}_Mpbh{ratio:.0e}_id'
+        assert population.population_dict[name]['configuration'].system_params['mC'] == mass
+        assert f'Prepared configuration for mPBH = {ratio} solar masses.\n' in messages
+    assert shared.call_count == 2 * len(population.mPBHs)
 
 
 def test_preprocess_population_builds_configuration(monkeypatch):

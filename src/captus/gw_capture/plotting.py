@@ -3,11 +3,9 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
 from captus.utils.plotting_utils import sci_notation_latex
 import os
-from matplotlib import rcParams
 import matplotlib as mpl
 from matplotlib.font_manager import FontProperties
 from tdpy.plotting import apply_plot_theme, configure_plot_style, plot_style
-from tdpy.verbosity import print
 from tdpy.verbosity import print
 
 save_directory = os.path.join(os.path.dirname(__file__), '../../results/plots/GW_Capture/')
@@ -74,8 +72,6 @@ def plot_n_eqs(m_pbh_values_in_Msun, v_inf_values_kms, n_eqs_grid, star, r, type
     n_eqs_grid = np.ma.masked_less_equal(n_eqs_grid, 0.0)
     vmin = float(n_eqs_grid.min())
     vmax = float(n_eqs_grid.max())
-
-    v_above_550 = np.array(v_inf_values_kms)[np.array(v_inf_values_kms) >= 550]
 
     plt.figure(figsize=(3.5, 3))
     plt.fill_betweenx(np.array(v_inf_values_kms), 

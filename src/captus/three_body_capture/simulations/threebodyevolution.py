@@ -50,6 +50,8 @@ class ThreeBodyEvolution:
 
             base_ss = SeedSequence(seed_)
             total_possible = np.sum([len(vdata['idx']) for vdata in sampled_mc_.values()])
+            # Assign streams before checking cached outputs so partial reruns keep
+            # the same random stream for each Monte Carlo sample index.
             all_child_sss = base_ss.spawn(int(total_possible))
 
             run_pars = []
@@ -78,6 +80,7 @@ class ThreeBodyEvolution:
                         ))
                     else:
                         skipped += 1
+                    # Advance even for cached files to preserve later seed mapping.
                     global_idx += 1
 
             all_pars.extend(run_pars)
@@ -114,6 +117,8 @@ class ThreeBodyEvolution:
 
         with multiprocessing.Pool(processes=processes) as pool:
             try:
+                # Results arrive in completion order. Stored sample IDs preserve
+                # their association with the original Monte Carlo inputs.
                 for res in pool.imap_unordered(rebound_worker, all_pars, chunksize=chunksize):
                     results.append(res)
                     completed += 1
@@ -140,7 +145,7 @@ class ThreeBodyEvolution:
 
         elapsed = datetime.datetime.now() - overall_start
         print(f"\n{'='*70}")
-        print(f"✓ ALL RUNS COMPLETE!")
+        print("✓ ALL RUNS COMPLETE!")
         print(f"Total time: {elapsed} ({elapsed.total_seconds()/60:.2f} min)")
         if total_to_run > 0:
             print(f"Average: {elapsed.total_seconds()/total_to_run:.2f} sec/simulation")

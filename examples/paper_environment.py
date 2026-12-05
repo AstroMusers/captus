@@ -15,7 +15,7 @@ def main() -> None:
         params = get_MW_params(radius_kpc)
         density_gev_cm3 = (
             params["DM_density"].to(u.kg / u.m**3) * const.c**2
-        ).to_value(u.GeV / u.cm**3)
+        ).to_value(u.GeV / u.cm**3)  # [GeV/cm^3]
         print(
             f"{radius_kpc:6.2f}  {density_gev_cm3:17.3f}  "
             f"{params['v_circ']:13.2f}  {params['DM_dispersion']:18.2f}"

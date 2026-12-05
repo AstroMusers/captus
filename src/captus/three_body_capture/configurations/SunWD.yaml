@@ -1,27 +1,27 @@
 ---
 system_param_dict:
-  mA: 9.942049353490255e+30 # Mass of the Sun in kg
-  mB: 9.942049353490255e+29  # Mass of Jupiter in kg
-  mC: 0       # Mass of the light PBH in kg
-  aB: 3739946767500.0
-  rB: 347850000.0
-  rA: 696265000.0
-  vB: 13320.11912400804
+  mA: 9.942049353490255e+30 # [kg] Mass of the Sun
+  mB: 9.942049353490255e+29 # [kg] Mass of the companion
+  mC: 0 # [kg] Mass of the light PBH
+  aB: 3739946767500.0 # [m]
+  rB: 347850000.0 # [m]
+  rA: 696265000.0 # [m]
+  vB: 13320.11912400804 # [m/s]
   eB: 0.0489
-  iB: 0.02275909344600606
+  iB: 0.02275909344600606  # [rad]
   epsilon: 0.1
 
 v_inf_grid_params: 
-  min_v: 1000  # Minimum incoming velocity in m/s
-  max_v: 39391.58742005489 # Maximum incoming velocity in m/s
+  min_v: 1000 # [m/s]
+  max_v: 39391.58742005489 # [m/s]
   n_v: 10  # Number of samples for incoming velocity
 simulation_param_dict:
   trials: 10000000        # int
   max_trials: 100000000   # int
-  max_execution_time: 3600  # int, in seconds
+  max_execution_time: 3600 # [s]
   sample_size: 100        # int
   max_e: 1.00          # float
-  vDM: 220000.0          # float
+  vDM: 220000.0 # [m/s]
 
 # system_param_dict:
 #   mA: 3.976819741396102e+30 # Mass of the Sun in kg

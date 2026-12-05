@@ -9,11 +9,12 @@ from typing import Any
 import numpy as np
 from astropy import constants as const
 from astropy import units as u
+from tdpy.statistics import weighted_squared_deviation_sum
 
 
 def _positive_scalar_quantity(value: u.Quantity, unit: u.UnitBase, name: str) -> u.Quantity:
     try:
-        quantity = u.Quantity(value).to(unit)
+        quantity = u.Quantity(value).to(unit)  # [requested unit]
     except (TypeError, ValueError, u.UnitConversionError) as error:
         raise ValueError(f"{name} must be a quantity convertible to {unit}.") from error
     if not quantity.isscalar or not np.isfinite(quantity.value) or quantity.value <= 0:
@@ -42,31 +43,32 @@ def compute_binary_planet_formation_rate(
     radius as Astropy quantities.
     """
 
-    mass = _positive_scalar_quantity(planet_mass, u.kg, "planet_mass")
+    mass = _positive_scalar_quantity(planet_mass, u.kg, "planet_mass")  # [kg]
     density = _positive_scalar_quantity(
         planet_number_density, 1 / u.m**3, "planet_number_density"
-    )
+    )  # [m^-3]
     dispersion = _positive_scalar_quantity(
         velocity_dispersion, u.m / u.s, "velocity_dispersion"
-    )
+    )  # [m/s]
     if not np.isfinite(chi1) or chi1 < 10.0:
         raise ValueError("chi1 must be finite and at least 10.")
 
     # For identical Maxwellian populations, <v_rel^2> = 6 sigma^2.
     hard_semimajor_axis = (const.G * mass / (3.0 * dispersion**2)).to(u.m)  # [m]
     if maximum_semimajor_axis is None:
-        maximum_axis = hard_semimajor_axis
+        maximum_axis = hard_semimajor_axis  # [m]
     else:
         maximum_axis = _positive_scalar_quantity(
             maximum_semimajor_axis, u.m, "maximum_semimajor_axis"
-        )
+        )  # [m]
     if maximum_axis > hard_semimajor_axis:
         raise ValueError(
             "maximum_semimajor_axis must not exceed the hard-binary scale."
         )
 
     interaction_radius = (2.0 * chi1 * hard_semimajor_axis).to(u.m)  # [m]
-    axis_fraction = (maximum_axis / hard_semimajor_axis).to_value(u.dimensionless_unscaled)
+    # The published cumulative rate scales as a_max^3, normalized here to a_fs.
+    axis_fraction = (maximum_axis / hard_semimajor_axis).to_value(u.dimensionless_unscaled)  # dimensionless
     formation_rate_density = (
         0.081
         * const.G**5
@@ -75,7 +77,7 @@ def compute_binary_planet_formation_rate(
         / dispersion**9
         * axis_fraction**3
         * np.sqrt(chi1)
-    ).to(1 / (u.m**3 * u.s))  # [1 / (m^3 s)]
+    ).to(1 / (u.m**3 * u.s))  # [m^-3 s^-1]
 
     return {
         "formation_rate_density": formation_rate_density,
@@ -147,10 +149,10 @@ class BinaryCaptureResult:
 def _validate_three_body_encounter(encounter: ThreeBodyEncounter) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if len(encounter.bodies) != 3:
         raise ValueError("A three-body encounter must contain exactly three bodies.")
-    masses = np.asarray([body.mass.to_value(u.Msun) for body in encounter.bodies])
-    positions = u.Quantity(encounter.positions).to_value(u.au)
-    velocities = u.Quantity(encounter.velocities).to_value(u.au / u.yr)
-    duration = _positive_scalar_quantity(encounter.integration_time, u.yr, "integration_time")
+    masses = np.asarray([body.mass.to_value(u.Msun) for body in encounter.bodies])  # [M_sun]
+    positions = u.Quantity(encounter.positions).to_value(u.au)  # [au]
+    velocities = u.Quantity(encounter.velocities).to_value(u.au / u.yr)  # [au/yr]
+    duration = _positive_scalar_quantity(encounter.integration_time, u.yr, "integration_time")  # [yr]
     if positions.shape != (3, 3) or velocities.shape != (3, 3):
         raise ValueError("positions and velocities must have shape (3, 3).")
     if not np.all(np.isfinite(masses)) or np.any(masses <= 0.0):
@@ -165,25 +167,26 @@ def _validate_three_body_encounter(encounter: ThreeBodyEncounter) -> tuple[np.nd
     relative_pair_energies = []
     for first in range(3):
         for second in range(first + 1, 3):
-            separation = np.linalg.norm(positions[second] - positions[first])
-            relative_speed = np.linalg.norm(velocities[second] - velocities[first])
+            separation = np.linalg.norm(positions[second] - positions[first])  # [au]
+            relative_speed = np.linalg.norm(velocities[second] - velocities[first])  # [au/yr]
             if separation <= 0.0:
                 raise ValueError("Initial positions must be distinct.")
-            gravitational_parameter = 4.0 * np.pi**2 * (masses[first] + masses[second])
+            gravitational_parameter = 4.0 * np.pi**2 * (masses[first] + masses[second])  # [au^3/yr^2]
+            # Pair specific energy is in AU^2/yr^2 under REBOUND's unit system.
             relative_pair_energies.append(
                 0.5 * relative_speed**2 - gravitational_parameter / separation
-            )
+            )  # [au^2/yr^2]
     if min(relative_pair_energies) < 0.0:
         raise ValueError("All pairs must be initially unbound.")
 
-    center_velocity = np.average(velocities, axis=0, weights=masses)
-    kinetic_energy = 0.5 * np.sum(masses[:, None] * (velocities - center_velocity) ** 2)
+    center_velocity = np.average(velocities, axis=0, weights=masses)  # [au/yr]
+    kinetic_energy = 0.5 * weighted_squared_deviation_sum(velocities, masses[:, None], center_velocity)  # [M_sun au^2/yr^2]
     potential_energy = sum(
         -4.0 * np.pi**2 * masses[first] * masses[second]
         / np.linalg.norm(positions[second] - positions[first])
         for first in range(3)
         for second in range(first + 1, 3)
-    )
+    )  # [M_sun au^2/yr^2]
     if kinetic_energy + potential_energy <= 0.0:
         raise ValueError("The initial three-body system must have positive total energy.")
     if not duration.isscalar:
@@ -211,10 +214,10 @@ def sample_equal_mass_unbound_encounter(
     rejected. The setup isolates one encounter and omits the surrounding cluster.
     """
 
-    mass = _positive_scalar_quantity(planet_mass, u.kg, "planet_mass")
+    mass = _positive_scalar_quantity(planet_mass, u.kg, "planet_mass")  # [kg]
     dispersion = _positive_scalar_quantity(
         velocity_dispersion, u.m / u.s, "velocity_dispersion"
-    )
+    )  # [m/s]
     if not np.isfinite(chi1) or chi1 < 10.0:
         raise ValueError("chi1 must be finite and at least 10.")
     if not np.isfinite(escape_separation_factor) or escape_separation_factor <= 1.0:
@@ -223,27 +226,30 @@ def sample_equal_mass_unbound_encounter(
         raise ValueError("max_resamples must be a positive integer.")
     radius = None if planet_radius is None else _positive_scalar_quantity(
         planet_radius, u.m, "planet_radius"
-    )
+    )  # [m]
 
-    mass_kg = mass.to_value(u.kg)
-    sigma = dispersion.to_value(u.m / u.s)
-    hard_axis = (const.G * mass / (3.0 * dispersion**2)).to(u.m)
-    interaction_radius = (2.0 * chi1 * hard_axis).to(u.m)
+    sigma = dispersion.to_value(u.m / u.s)  # [m/s]
+    hard_axis = (const.G * mass / (3.0 * dispersion**2)).to(u.m)  # [m]
+    interaction_radius = (2.0 * chi1 * hard_axis).to(u.m)  # [m]
     rng = np.random.default_rng(seed)
 
     for _ in range(max_resamples):
-        velocities = rng.normal(0.0, sigma, size=(3, 3))
-        speeds = np.linalg.norm(velocities, axis=1)
+        # Draw isotropic Maxwellian velocities and uniform-volume positions inside
+        # the interaction sphere, then reject initially bound pairs below.
+        velocities = rng.normal(0.0, sigma, size=(3, 3))  # [m/s]
+        speeds = np.linalg.norm(velocities, axis=1)  # [m/s]
         if np.min(speeds) <= 0.0:
             continue
         directions = rng.normal(size=(3, 3))
         norms = np.linalg.norm(directions, axis=1)
         if np.any(norms == 0.0):
             continue
-        radii = interaction_radius.to_value(u.m) * rng.random(3) ** (1.0 / 3.0)
-        positions_at_epoch = directions / norms[:, None] * radii[:, None]
-        epoch_time = 15.0 * interaction_radius.to_value(u.m) / np.min(speeds)
-        positions = positions_at_epoch - velocities * epoch_time
+        radii = interaction_radius.to_value(u.m) * rng.random(3) ** (1.0 / 3.0)  # [m]
+        positions_at_epoch = directions / norms[:, None] * radii[:, None]  # [m]
+        # Start before the nominal encounter, with the slowest body traveling
+        # fifteen interaction radii toward the sampled position.
+        epoch_time = 15.0 * interaction_radius.to_value(u.m) / np.min(speeds)  # [s]
+        positions = positions_at_epoch - velocities * epoch_time  # [m]
         encounter = ThreeBodyEncounter(
             bodies=tuple(
                 PlanetBody(
@@ -283,44 +289,46 @@ def _find_escaped_binary(simulation: Any, masses: np.ndarray, separation_factor:
                 particle_second.x - particle_first.x,
                 particle_second.y - particle_first.y,
                 particle_second.z - particle_first.z,
-            ])
+            ])  # [au]
             relative_velocity = np.array([
                 particle_second.vx - particle_first.vx,
                 particle_second.vy - particle_first.vy,
                 particle_second.vz - particle_first.vz,
-            ])
-            separation = np.linalg.norm(relative_position)
-            gravitational_parameter = simulation.G * (masses[first] + masses[second])
+            ])  # [au/yr]
+            separation = np.linalg.norm(relative_position)  # [au]
+            gravitational_parameter = simulation.G * (masses[first] + masses[second])  # [au^3/yr^2]
             specific_energy = (
                 0.5 * np.dot(relative_velocity, relative_velocity)
                 - gravitational_parameter / separation
-            )
+            )  # [au^2/yr^2]
+            # A capture needs a bound inner pair plus a third body that is
+            # unbound, receding, and beyond the configured hierarchy threshold.
             if specific_energy >= 0.0:
                 continue
-            semi_major_axis = -gravitational_parameter / (2.0 * specific_energy)
-            angular_momentum = np.cross(relative_position, relative_velocity)
+            semi_major_axis = -gravitational_parameter / (2.0 * specific_energy)  # [au]
+            angular_momentum = np.cross(relative_position, relative_velocity)  # [au^2/yr]
             eccentricity_vector = (
                 np.cross(relative_velocity, angular_momentum) / gravitational_parameter
                 - relative_position / separation
             )
             eccentricity = float(np.linalg.norm(eccentricity_vector))
-            binary_mass = masses[first] + masses[second]
+            binary_mass = masses[first] + masses[second]  # [M_sun]
             binary_position = (
                 masses[first] * np.array([particle_first.x, particle_first.y, particle_first.z])
                 + masses[second] * np.array([particle_second.x, particle_second.y, particle_second.z])
-            ) / binary_mass
+            ) / binary_mass  # [au]
             binary_velocity = (
                 masses[first] * np.array([particle_first.vx, particle_first.vy, particle_first.vz])
                 + masses[second] * np.array([particle_second.vx, particle_second.vy, particle_second.vz])
-            ) / binary_mass
+            ) / binary_mass  # [au/yr]
             particle_single = particles[single]
-            outer_position = np.array([particle_single.x, particle_single.y, particle_single.z]) - binary_position
-            outer_velocity = np.array([particle_single.vx, particle_single.vy, particle_single.vz]) - binary_velocity
-            outer_separation = np.linalg.norm(outer_position)
+            outer_position = np.array([particle_single.x, particle_single.y, particle_single.z]) - binary_position  # [au]
+            outer_velocity = np.array([particle_single.vx, particle_single.vy, particle_single.vz]) - binary_velocity  # [au/yr]
+            outer_separation = np.linalg.norm(outer_position)  # [au]
             outer_energy = (
                 0.5 * np.dot(outer_velocity, outer_velocity)
                 - simulation.G * np.sum(masses) / outer_separation
-            )
+            )  # [au^2/yr^2]
             moving_outward = np.dot(outer_position, outer_velocity) > 0.0
             if (
                 outer_energy > 0.0
@@ -331,8 +339,8 @@ def _find_escaped_binary(simulation: Any, masses: np.ndarray, separation_factor:
                 candidates.append((specific_energy, (first, second), single, semi_major_axis, eccentricity))
     if not candidates:
         return None
-    _, binary_indices, single_index, semi_major_axis, eccentricity = min(candidates)
-    return binary_indices, single_index, semi_major_axis, eccentricity
+    _, binary_indices, single_index, semi_major_axis, eccentricity = min(candidates)  # [au], dimensionless
+    return binary_indices, single_index, semi_major_axis, eccentricity  # [au], dimensionless
 
 
 def simulate_three_body_capture(encounter: ThreeBodyEncounter) -> BinaryCaptureResult:
@@ -340,14 +348,14 @@ def simulate_three_body_capture(encounter: ThreeBodyEncounter) -> BinaryCaptureR
 
     import rebound
 
-    masses, positions, velocities = _validate_three_body_encounter(encounter)
+    masses, positions, velocities = _validate_three_body_encounter(encounter)  # [M_sun], [au], [au/yr]
     simulation = rebound.Simulation()
     simulation.units = ("AU", "yr", "Msun")
     simulation.integrator = "ias15"
     simulation.collision = "direct"
     simulation.collision_resolve = "halt"
     for index, body in enumerate(encounter.bodies):
-        body_radius = 0.0 if body.radius is None else body.radius.to_value(u.au)
+        body_radius = 0.0 if body.radius is None else body.radius.to_value(u.au)  # [au]
         simulation.add(
             m=masses[index],
             r=body_radius,
@@ -359,20 +367,20 @@ def simulate_three_body_capture(encounter: ThreeBodyEncounter) -> BinaryCaptureR
             vz=velocities[index, 2],
         )
     simulation.move_to_com()
-    initial_energy_code = float(simulation.energy())
+    initial_energy_code = float(simulation.energy())  # [M_sun au^2/yr^2]
     initial_angular_momentum = np.array([
         sum(particle.m * (particle.y * particle.vz - particle.z * particle.vy) for particle in simulation.particles),
         sum(particle.m * (particle.z * particle.vx - particle.x * particle.vz) for particle in simulation.particles),
         sum(particle.m * (particle.x * particle.vy - particle.y * particle.vx) for particle in simulation.particles),
-    ])
-    integration_time = encounter.integration_time.to(u.yr)
+    ])  # [M_sun au^2/yr]
+    integration_time = encounter.integration_time.to(u.yr)  # [yr]
     capture = None
     status = "unresolved"
     time_grid = np.linspace(
         0.0,
         integration_time.to_value(u.yr),
         encounter.checkpoints + 1,
-    )[1:]
+    )[1:]  # [yr]
     for endpoint in time_grid:
         try:
             simulation.integrate(float(endpoint), exact_finish_time=1)
@@ -385,30 +393,31 @@ def simulate_three_body_capture(encounter: ThreeBodyEncounter) -> BinaryCaptureR
             encounter.escape_separation_factor,
         )
         if capture is not None:
+            # Stop at the first checkpoint where the binary-single outcome is resolved.
             status = "binary_capture"
             break
 
-    final_energy_code = float(simulation.energy())
+    final_energy_code = float(simulation.energy())  # [M_sun au^2/yr^2]
     final_angular_momentum = np.array([
         sum(particle.m * (particle.y * particle.vz - particle.z * particle.vy) for particle in simulation.particles),
         sum(particle.m * (particle.z * particle.vx - particle.x * particle.vz) for particle in simulation.particles),
         sum(particle.m * (particle.x * particle.vy - particle.y * particle.vx) for particle in simulation.particles),
-    ])
+    ])  # [M_sun au^2/yr]
     energy_error = abs(final_energy_code - initial_energy_code) / max(
         abs(initial_energy_code), np.finfo(float).tiny
-    )
+    )  # dimensionless
     angular_momentum_error = np.linalg.norm(
         final_angular_momentum - initial_angular_momentum
-    ) / max(np.linalg.norm(initial_angular_momentum), np.finfo(float).tiny)
-    energy_unit = u.Msun * (u.au / u.yr) ** 2
+    ) / max(np.linalg.norm(initial_angular_momentum), np.finfo(float).tiny)  # dimensionless
+    energy_unit = u.Msun * (u.au / u.yr) ** 2  # [M_sun au^2/yr^2]
 
     binary_indices = None
     single_index = None
     semi_major_axis = None
     eccentricity = None
     if capture is not None:
-        binary_indices, single_index, semi_major_axis_code, eccentricity = capture
-        semi_major_axis = semi_major_axis_code * u.au
+        binary_indices, single_index, semi_major_axis_code, eccentricity = capture  # [au], dimensionless
+        semi_major_axis = semi_major_axis_code * u.au  # [au]
 
     return BinaryCaptureResult(
         status=status,
@@ -429,7 +438,15 @@ def _poisson_count_log_likelihood(values: np.ndarray, state: dict[str, float]) -
     scale = float(values[0])
     if not np.isfinite(scale) or scale <= 0.0:
         return -np.inf
-    expected_count = scale * state["base_expected_count"]
+    expected_count = (
+        # Convert formed systems into expected detected survivors, then add
+        # unrelated events before evaluating the Poisson count likelihood.
+        scale
+        * state["base_expected_count"]
+        * state.get("survival_fraction", 1.0)
+        * state.get("detection_efficiency", 1.0)
+        + state.get("background_expected_count", 0.0)
+    )
     observed_count = int(state["observed_count"])
     from pcat.likelihood import poisson_log_likelihood
 
@@ -442,6 +459,9 @@ def infer_binary_planet_rate_normalization_pcat(
     exposure_time: u.Quantity,
     observed_count: int,
     *,
+    survival_fraction: float = 1.0,
+    detection_efficiency: float = 1.0,
+    background_expected_count: float = 0.0,
     normalization_bounds: tuple[float, float] = (0.01, 5.0),
     chain_count: int = 4,
     sample_count: int = 1000,
@@ -454,12 +474,14 @@ def infer_binary_planet_rate_normalization_pcat(
     """Infer a rate-normalization factor with PCAT's fixed-dimensional sampler.
 
     The Poisson likelihood compares ``observed_count`` with the expected count
-    from the supplied rate density, volume, exposure time, and fitted
-    normalization. It omits survey selection, binary disruption, and
-    contamination.
+    from the supplied rate density, volume, exposure time, survival fraction,
+    detection efficiency, background expectation, and fitted normalization.
+    The survival fraction, detection efficiency, and background expectation
+    are fixed inputs, not inferred from the count.
     """
 
     try:
+        from pcat.diagnostics import posterior_convergence
         from pcat.fixed import sample_fixed_chains
     except ModuleNotFoundError as error:
         if error.name == "pcat" or (error.name or "").startswith("pcat."):
@@ -471,25 +493,50 @@ def infer_binary_planet_rate_normalization_pcat(
 
     rate_density = _positive_scalar_quantity(
         formation_rate_density, 1 / (u.m**3 * u.s), "formation_rate_density"
-    )
-    volume = _positive_scalar_quantity(cluster_volume, u.m**3, "cluster_volume")
-    duration = _positive_scalar_quantity(exposure_time, u.s, "exposure_time")
+    )  # [m^-3 s^-1]
+    volume = _positive_scalar_quantity(cluster_volume, u.m**3, "cluster_volume")  # [m^3]
+    duration = _positive_scalar_quantity(exposure_time, u.s, "exposure_time")  # [s]
     if isinstance(observed_count, bool) or not isinstance(observed_count, (int, np.integer)):
         raise ValueError("observed_count must be a nonnegative integer.")
     if observed_count < 0:
         raise ValueError("observed_count must be a nonnegative integer.")
     if chain_count < 1 or sample_count < 1 or burn_count < 0:
-        raise ValueError("chain_count and sample_count must be positive; burn_count cannot be negative.")
+        raise ValueError("chain_count and sample_count must be positive. burn_count cannot be negative.")
+
+    fractions = (survival_fraction, detection_efficiency)
+    if any(
+        isinstance(value, (bool, np.bool_))
+        or not np.isscalar(value)
+        or not np.isfinite(value)
+        or not 0.0 <= value <= 1.0
+        for value in fractions
+    ):
+        raise ValueError("survival_fraction and detection_efficiency must be between 0 and 1.")
+    if survival_fraction * detection_efficiency == 0.0:
+        raise ValueError("The product of survival_fraction and detection_efficiency must be positive.")
+    if (
+        isinstance(background_expected_count, (bool, np.bool_))
+        or not np.isscalar(background_expected_count)
+        or not np.isfinite(background_expected_count)
+        or background_expected_count < 0.0
+    ):
+        raise ValueError("background_expected_count must be finite and nonnegative.")
 
     lower, upper = normalization_bounds
     if not np.isfinite(lower) or not np.isfinite(upper) or lower <= 0.0 or upper <= lower:
         raise ValueError("normalization_bounds must satisfy 0 < lower < upper.")
-    base_expected_count = float((rate_density * volume * duration).to_value(u.dimensionless_unscaled))
+    base_expected_count = float((rate_density * volume * duration).to_value(u.dimensionless_unscaled))  # dimensionless count
     if not np.isfinite(base_expected_count) or base_expected_count <= 0.0:
         raise ValueError("The baseline expected formation count must be positive and finite.")
 
-    sampler_output = sample_fixed_chains(
-        {"observed_count": int(observed_count), "base_expected_count": base_expected_count},
+    chain, log_probability, sampler_state = sample_fixed_chains(
+        {
+            "observed_count": int(observed_count),
+            "base_expected_count": base_expected_count,
+            "survival_fraction": float(survival_fraction),
+            "detection_efficiency": float(detection_efficiency),
+            "background_expected_count": float(background_expected_count),
+        },
         _poisson_count_log_likelihood,
         None,
         ["rate_normalization"],
@@ -506,15 +553,31 @@ def infer_binary_planet_rate_normalization_pcat(
         typeverb=typeverb,
         boolcheckconv=boolcheckconv,
         seed=seed,
+        return_state=True,
     )
-    normalization_samples = np.asarray(sampler_output[0], dtype=float)[..., 0]
-    log_probability = np.asarray(sampler_output[1], dtype=float)
+    normalization_samples = np.asarray(chain, dtype=float)[..., 0]
+    log_probability = np.asarray(log_probability, dtype=float)
+    convergence = posterior_convergence(sampler_state)
+    expected_formation_count = base_expected_count * normalization_samples  # dimensionless count
+    expected_detected_count = (
+        expected_formation_count * survival_fraction * detection_efficiency
+    )
     return {
         "normalization_samples": normalization_samples,
         "formation_rate_density_samples": rate_density * normalization_samples,
-        "expected_formation_count_samples": base_expected_count * normalization_samples,
+        "expected_formation_count_samples": expected_formation_count,
+        "expected_detected_survivors_count_samples": expected_detected_count,
+        "expected_observed_count_samples": expected_detected_count + background_expected_count,
         "log_probability": log_probability,
+        "convergence": {
+            "converged": bool(convergence["converged"]),
+            "max_rhat": float(convergence["max_rhat"]),
+            "min_effective_sample_size": float(convergence["min_effective_sample_size"]),
+        },
         "base_expected_count": base_expected_count,
+        "survival_fraction": float(survival_fraction),
+        "detection_efficiency": float(detection_efficiency),
+        "background_expected_count": float(background_expected_count),
         "sampler": "PCAT",
     }
 

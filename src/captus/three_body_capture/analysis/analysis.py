@@ -3,16 +3,9 @@ import glob
 import numpy as np
 import captus.utils.calculations as calc
 from astropy import units as u
-import astropy.constants as const
-import captus.three_body_capture.configurations.configuration as config
-import captus.utils.misc as misc
-import pandas as pd
-import scipy.stats as stats
 from pathlib import Path
 from scipy.stats import norm
 import copy
-import pickle
-import json
 
 # REPO_ROOT = misc._resolve_repo_root()
 # print(f'Using REPO_ROOT: {REPO_ROOT}')
@@ -40,12 +33,6 @@ class Analysis:
             self.rng = np.random.default_rng(seed)
         else:
             self.rng = rng
-
-        if self.simulation_param_dict['importance_sampling']:
-            trials = self.simulation_param_dict['max_trials']
-        else:
-            trials = self.simulation_param_dict['trials']
-
 
         if results_dir_mc is not None:
             if isinstance(results_dir_mc, list):
@@ -125,7 +112,7 @@ class Analysis:
             else:
                 mc_files = glob.glob(os.path.join(self.mc_dir, "monte_carlo_results_*.npz"))
         else:
-            mc_files = glob.glob(os.path.join(self.mc_dir, f"monte_carlo_results_*.npz"))[:self.load]
+                mc_files = glob.glob(os.path.join(self.mc_dir, "monte_carlo_results_*.npz"))[:self.load]
         
         for mc_path in mc_files:
             try:
@@ -387,7 +374,7 @@ class Analysis:
     # km/s rounded to nearest integer, prefixed with 'V'
         return f"V{int(np.rint(v_inf_mps/1e3))}"
     
-    def get_combined_dictionary(self, r=8, time_averages=False, update=False, use_cached_data=True):
+    def get_combined_dictionary(self, r=8, time_averages=False, update=False, use_cached_data=True):  # [kpc] r
 
         if hasattr(self, 'results_dictionary') and use_cached_data:
             if not update and not time_averages:
@@ -434,7 +421,7 @@ class Analysis:
                         rebound_npz_list
                     )
                     catalog[v_key]['rebound_by_i'] = rebound_by_i
-                    catalog[v_key]['occurrences'] = self._get_occurrences(catalog[v_key]['mc'], rebound_npz_list, sampled_mc_results, masks, r)
+                    catalog[v_key]['occurrences'] = self._get_occurrences(rebound_npz_list, sampled_mc_results, masks, r)
 
                 catalog['total_occurrences_trapz'] = self._total_occurrences_trapz(catalog)
                 catalog['total_occurrences_gl'] = self._total_occurrences_gl(catalog)
@@ -513,7 +500,7 @@ class Analysis:
                 catalog[v_key] = {
 
                     **sampled_mc_results,  # include sampled MC metadata at top level for easy access
-                    "v_inf_au_yr": (float(mc_npz['v_inf']) * u.m / u.s).to(u.au / u.yr).value if mc_npz is not None else None,
+                    "v_inf_au_yr": (float(mc_npz['v_inf']) * u.m / u.s).to(u.au / u.yr).value if mc_npz is not None else None,  # [au/yr]
                     "sampled_capture_count": len(sampled_mc_results['idx']) if sampled_mc_results is not None else 0,
 
 
@@ -525,7 +512,7 @@ class Analysis:
                     # Compute derived data per-entry
                     "termination_counts": self._get_termination_counts(rebound_npz_list),
                     "masks": masks,
-                    "occurrences": self._get_occurrences(mc_npz, rebound_npz_list, sampled_mc_results, masks, r),
+                    "occurrences": self._get_occurrences(rebound_npz_list, sampled_mc_results, masks, r),
 
                     
                     # # Time averaged data
@@ -619,7 +606,7 @@ class Analysis:
             np.mean(entry[parameter_key]) 
             for entry in rebound_list 
             if hasattr(entry, 'files') and parameter_key in entry.files
-        ]
+        ]  # [same unit as parameter_key]
         
         if len(time_avg_list) == 0:
             print(f"Warning: No {parameter_key} found in Rebound entries.")
@@ -628,7 +615,7 @@ class Analysis:
         # ✅ OPTIMIZATION 2: Return as numpy array directly (no intermediate list)
         return np.asarray(time_avg_list, dtype=np.float64)
 
-    def update_results_dictionary(self, r=8):
+    def update_results_dictionary(self, r=8):  # [kpc] r
         self.results_dictionary = self.get_combined_dictionary(r, update=True)
 
     def set_bootstrap(self, do_bootstrap=True):
@@ -747,7 +734,7 @@ class Analysis:
 
     
 
-    def _get_occurrences(self, mc_npz, rebound_list, sampled_mc, masks, r):
+    def _get_occurrences(self, rebound_list, sampled_mc, masks, r):
         """
         Compute occurrence metrics for a single v bin.
         Pure function: takes inputs, returns occurrences dict.
@@ -756,7 +743,6 @@ class Analysis:
         mB = self.system_param_dict["mB"]   
         mC = self.system_param_dict["mC"]
         aB = self.system_param_dict["aB"]
-        vdm = self.simulation_param_dict['vDM']
         muA = calc.standard_gravitational_parameter(mA, mC)
         muB = calc.standard_gravitational_parameter(mB, mC)
 
@@ -765,33 +751,31 @@ class Analysis:
         check2 = int(sampled_mc['checks'][2])
 
         epsilon = sampled_mc["epsilon"] 
-        b = sampled_mc["cap_b"]  # in meters
+        b = sampled_mc["cap_b"]  # [m]
         # b_max = np.max(sampled_mc["cap_bmax"])  # in meters
         # b_min = np.min(sampled_mc["cap_bmin"])  # in meters
-        v_inf = sampled_mc["v_inf"]  # in m/s
-        v_inf_km_s = (v_inf*u.m/u.s).to(u.km/u.s).value  # in km/s
-        v_inf_au_yr = (v_inf*u.m/u.s).to(u.au/u.yr).value
-        vdm_au_yr = (vdm*u.m/u.s).to(u.au/u.yr).value
-        b_au = (b * u.m).to(u.au).value
+        v_inf = sampled_mc["v_inf"]  # [m/s]
+        v_inf_km_s = (v_inf*u.m/u.s).to(u.km/u.s).value  # [km/s]
+        b_au = (b * u.m).to(u.au).value  # [au]
 
-        rClose = calc.r_close(epsilon, muA, muB, aB)
-        aC = aB - rClose
-        v1Mag = calc.v_1_mag(v_inf, muA, muB, aC, rClose)
-        v1Mag_au = (v1Mag*u.m / u.s).to(u.au/u.yr).value
+        rClose = calc.r_close(epsilon, muA, muB, aB)  # [m]
+        aC = aB - rClose  # [m]
+        v1Mag = calc.v_1_mag(v_inf, muA, muB, aC, rClose)  # [m/s]
+        v1Mag_au = (v1Mag*u.m / u.s).to(u.au/u.yr).value  # [au/yr]
 
         # b_max_sampled = np.max(b_au)
         # b_min_sampled = np.min(b_au)
-        b_min_sampled = sampled_mc['cap_bmin']
-        b_max_sampled = sampled_mc['cap_bmax']
+        b_min_sampled = sampled_mc['cap_bmin']  # [m]
+        b_max_sampled = sampled_mc['cap_bmax']  # [m]
 
-        sigma_au2 = np.array(2*np.pi*b_au**2)
+        sigma_au2 = np.array(2*np.pi*b_au**2)  # [au^2]
 
         # f_approx = (np.sqrt(2/np.pi)) * (v_inf_au_yr**2 / (vdm_au_yr**3)) * np.exp(- (v_inf_au_yr)**2/(2*vdm_au_yr**2))
-        f_approx_local = calc.v_pbh_pdf(v_inf_km_s, r = r) # local PDF value at this v_inf, in units of 1/(au/yr)
+        f_approx_local = calc.v_pbh_pdf(v_inf_km_s, r = r)  # [yr/au], local speed PDF
         f_approx_local = f_approx_local.value
         # f_approx_local = f_approx
         # sigma_cap = sampled_mc["sigma_MC_dsigma_au2"] * n_sampled / check2
-        sigma_cap_array, sigma_cap = calc.capture_cross_section(b_mins=b_min_sampled, b_maxs=b_max_sampled, b_cap=b, n_sampled=check2)  # in au^2
+        sigma_cap_array, sigma_cap = calc.capture_cross_section(b_mins=b_min_sampled, b_maxs=b_max_sampled, n_sampled=check2)  # [au^2]
         # sigma_cap_recalc = calc.capture_cross_section_MC(b, n_sampled, b_min, b_max)
         # sigma_cap = (sampled_mc["sigma_MC_dsigma_captured_m2"] * u.m**2).to(u.au**2).value
         # sigma_cap = np.sum((sampled_mc["capture_cross_sections_captured"]* u.m**2).to(u.au**2).value)  # already in au^2
@@ -802,12 +786,12 @@ class Analysis:
         # b_min = np.min(b_min_sampled*u.m).to(u.au).value
         # sigma_cap_array = 2 * np.pi * (b_max - b_min)  * (b_au / check2)  # in au^2
 
-        capture_cross_section_total = sigma_cap.value
-        capture_cross_section_total_array = sigma_cap_array.value
+        capture_cross_section_total = sigma_cap.value  # [au^2]
+        capture_cross_section_total_array = sigma_cap_array.value  # [au^2]
 
-        capture_rate = f_approx_local * capture_cross_section_total * v1Mag_au
+        capture_rate = f_approx_local * capture_cross_section_total * v1Mag_au  # [au^2]
         # capture_rate_r = f_approx * capture_cross_section_total * v1Mag_au
-        capture_rate_array = f_approx_local * capture_cross_section_total_array * v1Mag_au
+        capture_rate_array = f_approx_local * capture_cross_section_total_array * v1Mag_au  # [au^2]
 
         if rebound_list is None:
             print("Warning: No Rebound data to compute termination rate and Neq occurrences and no masks.")
@@ -841,16 +825,11 @@ class Analysis:
         ej_mask = masks["ejection"]
         coll_mask = masks["collision"]
         term_mask = masks["termination"]
-        complete_mask = masks["completed"]
-
         n_ejected = int(np.sum(ej_mask))
         n_collided = int(np.sum(coll_mask))
         n_terminated = int(np.sum(term_mask))
-        n_completed = int(np.sum(complete_mask))
         frac_ejected = n_ejected / n_sampled if n_sampled > 0 else 0.0
         frac_collided = n_collided / n_sampled if n_sampled > 0 else 0.0
-        frac_terminated = n_terminated / n_sampled if n_sampled > 0 else 0.0
-        frac_completed = n_completed / n_sampled if n_sampled > 0 else 0.0
         
 
         # # capture_cross_section_exclude_coll = capture_cross_section_total - ((capture_cross_section_total/b_max**2) * b_min**2)  # in au^2
@@ -864,51 +843,51 @@ class Analysis:
             len(rebound_list),
             np.nan,
             dtype=float,
-        )
+        )  # [yr]
 
         for i, entry in enumerate(rebound_list):
             if "lifetime" in entry.files:
                 lifetime = float(
                     np.asarray(entry["lifetime"]).item()
-                )
-                lifetimes_arr[i] = lifetime   
+                )  # [yr]
+                lifetimes_arr[i] = lifetime  # [yr]
 
-        terminations = [1/l if l is not None else 0 for l in lifetimes_arr]
+        terminations = [1/l if l is not None else 0 for l in lifetimes_arr]  # [1/yr]
         
         # Convert to numpy array for vectorized boolean masking
         valid = np.isfinite(lifetimes_arr)
 
         ejected_lifetimes = lifetimes_arr[
             (ej_mask == 1) & valid
-        ]
+        ]  # [yr]
 
         collided_lifetimes = lifetimes_arr[
             (coll_mask == 1) & valid
-        ]
+        ]  # [yr]
 
         terminated_lifetimes = lifetimes_arr[
             (term_mask == 1) & valid
-        ]
+        ]  # [yr]
         
         # lifetimes_average = np.mean(lifetimes) if len(lifetimes) > 0 else None
         # total_rate = 1 / lifetimes_average if lifetimes_average is not None and lifetimes_average > 0 else 0.0
         lifetimes_average, bootstrap_dict = self._get_lifetime_calc(
             rebound_list
-        )
+        )  # [yr]
 
         if lifetimes_average is not None and lifetimes_average > 0:
-            total_rate = 1.0 / lifetimes_average
-            neq_total = capture_rate * lifetimes_average
+            total_rate = 1.0 / lifetimes_average  # [1/yr]
+            neq_total = capture_rate * lifetimes_average  # [au^2 yr]
         else:
-            total_rate = 0.0
-            neq_total = 0.0
+            total_rate = 0.0  # [1/yr]
+            neq_total = 0.0  # [au^2 yr]
 
-        lifetimes_ejected_average = np.mean(ejected_lifetimes) if len(ejected_lifetimes) > 0 else None
-        ejection_rate = 1 / lifetimes_ejected_average if lifetimes_ejected_average is not None and lifetimes_ejected_average > 0 else 0.0   
-        lifetimes_collided_average = np.mean(collided_lifetimes) if len(collided_lifetimes) > 0 else None
-        collision_rate = 1 / lifetimes_collided_average if lifetimes_collided_average is not None and lifetimes_collided_average > 0 else 0.0
-        lifetimes_terminated_average = np.mean(terminated_lifetimes) if len(terminated_lifetimes) > 0 else None
-        termination_rate = 1 / lifetimes_terminated_average if lifetimes_terminated_average is not None and lifetimes_terminated_average > 0 else 0.0   
+        lifetimes_ejected_average = np.mean(ejected_lifetimes) if len(ejected_lifetimes) > 0 else None  # [yr]
+        ejection_rate = 1 / lifetimes_ejected_average if lifetimes_ejected_average is not None and lifetimes_ejected_average > 0 else 0.0  # [1/yr]
+        lifetimes_collided_average = np.mean(collided_lifetimes) if len(collided_lifetimes) > 0 else None  # [yr]
+        collision_rate = 1 / lifetimes_collided_average if lifetimes_collided_average is not None and lifetimes_collided_average > 0 else 0.0  # [1/yr]
+        lifetimes_terminated_average = np.mean(terminated_lifetimes) if len(terminated_lifetimes) > 0 else None  # [yr]
+        termination_rate = 1 / lifetimes_terminated_average if lifetimes_terminated_average is not None and lifetimes_terminated_average > 0 else 0.0  # [1/yr]
 
         # # total_rate = (len([l for l in lifetimes if l is not None]) / 
         # #               np.sum([l for l in lifetimes if l is not None])) if len(lifetimes) > 0 else 0.0
@@ -919,12 +898,12 @@ class Analysis:
         # termination_rate = (len([l for l in terminated_lifetimes if l is not None]) / 
         #                    np.sum([l for l in terminated_lifetimes if l is not None])) if len(terminated_lifetimes) > 0 else 0.0
 
-        neq_ejected = frac_ejected * capture_rate / ejection_rate if ejection_rate > 0 else 0.0
-        neq_collided = frac_collided * capture_rate / collision_rate if collision_rate > 0 else 0.0
-        neq_terminated = capture_rate / termination_rate if termination_rate > 0 else 0.0
+        neq_ejected = frac_ejected * capture_rate / ejection_rate if ejection_rate > 0 else 0.0  # [au^2 yr]
+        neq_collided = frac_collided * capture_rate / collision_rate if collision_rate > 0 else 0.0  # [au^2 yr]
+        neq_terminated = capture_rate / termination_rate if termination_rate > 0 else 0.0  # [au^2 yr]
         # neq_total = capture_rate / total_rate if total_rate > 0 else 0.0
         # neq_total_r = capture_rate_r / total_rate if total_rate > 0 else 0.0
-        neq_total_array = capture_rate_array / total_rate if total_rate > 0 else 0.0
+        neq_total_array = capture_rate_array / total_rate if total_rate > 0 else 0.0  # [au^2 yr]
 
         return {
             "n_captured": n_captured,
@@ -975,10 +954,10 @@ class Analysis:
         Uses canonical v_inf_au_yr from catalog entries.
         """
         v_keys = catalog.get('v_keys', [])  # sort by integer value after 'V'
-        x_vals = [catalog[v]['v_inf_au_yr'] for v in v_keys if 'v_inf_au_yr' in catalog[v] and 'occurrences' in catalog[v]]
+        x_vals = [catalog[v]['v_inf_au_yr'] for v in v_keys if 'v_inf_au_yr' in catalog[v] and 'occurrences' in catalog[v]]  # [au/yr]
         total_captured = sum([catalog[v]['occurrences']["n_captured"] for v in v_keys if 'occurrences' in catalog[v]])
-        y_capture_rate = [catalog[v]['occurrences']["capture_rate"] for v in v_keys if 'occurrences' in catalog[v]]
-        total_cap_rate = calc.integrate_trapezoidal(x=x_vals, y=y_capture_rate)
+        y_capture_rate = [catalog[v]['occurrences']["capture_rate"] for v in v_keys if 'occurrences' in catalog[v]]  # [au^2]
+        total_cap_rate = calc.integrate_trapezoidal(x=x_vals, y=y_capture_rate)  # [au^3/yr]
 
         if len(self.rebound_results) == 0 or self.load_rebound is False:
             print("Warning: No Rebound results found. Only calculating the capture rate totals without occurrence integration.")
@@ -1001,16 +980,16 @@ class Analysis:
         total_collided = sum([catalog[v]['occurrences']["n_collided"] for v in v_keys if 'occurrences' in catalog[v]])
         total_terminated = sum([catalog[v]['occurrences']["n_terminated"] for v in v_keys if 'occurrences' in catalog[v]])
         # Use canonical v_inf_au_yr from catalog entries (no nested lookup needed)
-        y_total = [catalog[v]['occurrences']["total_systems_neq"] for v in v_keys if 'occurrences' in catalog[v]]
+        y_total = [catalog[v]['occurrences']["total_systems_neq"] for v in v_keys if 'occurrences' in catalog[v]]  # [au^2 yr]
         # y_total_2 = [catalog[v]['occurrences']["total_systems_neq_2"] for v in v_keys if 'occurrences' in catalog[v]]
-        y_collided = [catalog[v]['occurrences']["collided_systems_neq"] for v in v_keys if 'occurrences' in catalog[v]]
-        y_ejected = [catalog[v]['occurrences']["ejected_systems_neq"] for v in v_keys if 'occurrences' in catalog[v]]
-        y_terminated = [catalog[v]['occurrences']["terminated_systems_neq"] for v in v_keys if 'occurrences' in catalog[v]]
-        total_systems_neq = calc.integrate_trapezoidal(x=x_vals, y=y_total)
+        y_collided = [catalog[v]['occurrences']["collided_systems_neq"] for v in v_keys if 'occurrences' in catalog[v]]  # [au^2 yr]
+        y_ejected = [catalog[v]['occurrences']["ejected_systems_neq"] for v in v_keys if 'occurrences' in catalog[v]]  # [au^2 yr]
+        y_terminated = [catalog[v]['occurrences']["terminated_systems_neq"] for v in v_keys if 'occurrences' in catalog[v]]  # [au^2 yr]
+        total_systems_neq = calc.integrate_trapezoidal(x=x_vals, y=y_total)  # [au^3]
         # total_systems_neq_2 = calc.integrate_trapezoidal(x=x_vals, y=y_total_2)
-        collided_systems_neq = calc.integrate_trapezoidal(x=x_vals, y=y_collided)
-        ejected_systems_neq = calc.integrate_trapezoidal(x=x_vals, y=y_ejected)
-        terminated_systems_neq = calc.integrate_trapezoidal(x=x_vals, y=y_terminated)
+        collided_systems_neq = calc.integrate_trapezoidal(x=x_vals, y=y_collided)  # [au^3]
+        ejected_systems_neq = calc.integrate_trapezoidal(x=x_vals, y=y_ejected)  # [au^3]
+        terminated_systems_neq = calc.integrate_trapezoidal(x=x_vals, y=y_terminated)  # [au^3]
 
 
         return {
@@ -1043,8 +1022,8 @@ class Analysis:
             except Exception:
                 return float(val)
             
-        x_vals = []    
-        y_capture_rate = []
+        x_vals = []  # [au/yr]
+        y_capture_rate = []  # [au^2]
         v_keys = catalog.get("v_keys", [])
         for v_key in v_keys:
             if not isinstance(v_key, str) or not v_key.startswith('V'):
@@ -1054,14 +1033,14 @@ class Analysis:
             occ = entry.get('occurrences')    
             x = entry.get('v_inf_au_yr')
             r_cap = occ.get('capture_rate')
-            cap_rate = _f(r_cap)
+            cap_rate = _f(r_cap)  # [au^2]
             y_capture_rate.append(cap_rate)
             x_vals.append(x)
 
         order = np.argsort(x_vals)
-        x = np.asarray(x_vals)[order]
-        y_capture_rate = np.asarray(y_capture_rate)[order]
-        captured_rate_gl = calc.integrate_gauss_legendre(x, y_capture_rate, n=100)
+        x = np.asarray(x_vals)[order]  # [au/yr]
+        y_capture_rate = np.asarray(y_capture_rate)[order]  # [au^2]
+        captured_rate_gl = calc.integrate_gauss_legendre(x, y_capture_rate, n=100)  # [au^3/yr]
 
 
         if len(self.rebound_results) == 0 or self.load_rebound is False:
@@ -1076,12 +1055,11 @@ class Analysis:
                 "termination_rate_gl": 0.0,
             }
         
-        y_total = []
-        y_total_r = []
-        y_collided = []
-        y_ejected = []
-        y_terminated = []
-        y_termination_rate = []
+        y_total = []  # [au^2 yr]
+        y_collided = []  # [au^2 yr]
+        y_ejected = []  # [au^2 yr]
+        y_terminated = []  # [au^2 yr]
+        y_termination_rate = []  # [1/yr]
 
         for v_key in v_keys:
 
@@ -1106,7 +1084,6 @@ class Analysis:
             
             total_neq = occ.get('total_systems_neq')
             # total_neq_2 = occ.get('total_systems_neq_2')
-            total_neq_r = occ.get('total_systems_neq_r')
             collided_neq = occ.get('collided_systems_neq')
             ejected_neq = occ.get('ejected_systems_neq')
             terminated_neq = occ.get('terminated_systems_neq')
@@ -1115,13 +1092,13 @@ class Analysis:
             # if any(v is None for v in (total_neq, collided_neq, ejected_neq, terminated_neq)):
             #     continue
 
-            t = _f(total_neq)
+            t = _f(total_neq)  # [au^2 yr]
             # t2 = _f(total_neq_2)
             # t_r = _f(total_neq_r)
-            c = _f(collided_neq)
-            e = _f(ejected_neq)
-            r = _f(terminated_neq)
-            term_rate = _f(r_term)
+            c = _f(collided_neq)  # [au^2 yr]
+            e = _f(ejected_neq)  # [au^2 yr]
+            r = _f(terminated_neq)  # [au^2 yr]
+            term_rate = _f(r_term)  # [1/yr]
 
             # if not (np.isfinite(x) and np.isfinite(t)  and np.isfinite(c) and np.isfinite(e) and np.isfinite(r)):
             #     continue
@@ -1142,15 +1119,15 @@ class Analysis:
         y_collided = np.asarray(y_collided)[order]
         y_ejected = np.asarray(y_ejected)[order]
         y_terminated = np.asarray(y_terminated)[order]
-        y_termination_rate = np.asarray(y_termination_rate)[order]
+        y_termination_rate = np.asarray(y_termination_rate)[order]  # [1/yr]
         
-        total_gl = calc.integrate_gauss_legendre(x, y_total, n=100)
+        total_gl = calc.integrate_gauss_legendre(x, y_total, n=100)  # [au^3]
         # total_2_gl = calc.integrate_gauss_legendre(x, y_total_2, n=100)
         # total_r_gl = calc.integrate_gauss_legendre(x, y_total_r, n=100)
-        collided_gl = calc.integrate_gauss_legendre(x, y_collided, n=100)
-        ejected_gl = calc.integrate_gauss_legendre(x, y_ejected, n=100)
-        terminated_gl = calc.integrate_gauss_legendre(x, y_terminated, n=100)
-        termination_rate_gl = calc.integrate_gauss_legendre(x, y_termination_rate, n=100)
+        collided_gl = calc.integrate_gauss_legendre(x, y_collided, n=100)  # [au^3]
+        ejected_gl = calc.integrate_gauss_legendre(x, y_ejected, n=100)  # [au^3]
+        terminated_gl = calc.integrate_gauss_legendre(x, y_terminated, n=100)  # [au^3]
+        termination_rate_gl = calc.integrate_gauss_legendre(x, y_termination_rate, n=100)  # [au/yr^2]
 
         return {
             'total_systems_neq_gl': total_gl,
@@ -1167,11 +1144,11 @@ class Analysis:
     def _get_errors(self, catalog, percentile=0.95):
 
         v_keys = catalog.get('v_keys', [])
-        v_inf_au_yr = [catalog[v]['v_inf_au_yr'] for v in v_keys]
-        Neq_std_list, Caprate_std_list, Capcrossec_std_list = [], [], []
-        Neq_list, Caprate_list, Capcrossec_list = [], [], []
+        v_inf_au_yr = [catalog[v]['v_inf_au_yr'] for v in v_keys]  # [au/yr]
+        Capcrossec_std_list = []
+        Neq_list, Caprate_list = [], []  # [au^2 yr] Neq, [au^2] capture rate
         Neq_tot = catalog['total_occurrences_gl']['total_systems_neq_gl'] if 'total_systems_neq_gl' in catalog['total_occurrences_gl'] else None
-        Caprate_tot = catalog['total_occurrences_gl']['capture_rate_gl'] if 'capture_rate_gl' in catalog['total_occurrences_gl'] else None
+        Caprate_tot = catalog['total_occurrences_gl']['capture_rate_gl'] if 'capture_rate_gl' in catalog['total_occurrences_gl'] else None  # [au^3/yr]
 
         for v in v_keys:
             neq = catalog[v]['occurrences']['total_systems_neq'] if 'total_systems_neq' in catalog[v]['occurrences'] else None
@@ -1179,22 +1156,20 @@ class Analysis:
             cap_tot = catalog[v]['occurrences']['capture_cross_section_total']
             b_min_sampled = catalog[v]['cap_bmin']
             b_max_sampled = catalog[v]['cap_bmax']
-            bi = catalog[v]['cap_b'] if 'cap_b' in catalog[v] else None
             n_samp = catalog[v]['checks'][2]
-            sigma, se, ci = calc.capture_cross_section_and_error(bi, b_min_sampled, b_max_sampled, n_sampled=n_samp, conf=percentile)
+            sigma, se, ci = calc.capture_cross_section_and_error(b_min_sampled, b_max_sampled, n_sampled=n_samp, conf=percentile)  # [au^2], [au^2], [au^2]
             # Check if cap_tot and sigma matches
             if not np.isclose(cap_tot, sigma, rtol=0.01):
                 print(f"v={v}: Warning: capture cross-section total = {cap_tot:.2e} au^2, sigma from error calculation = {sigma:.2e} au^2 capture cross-section total and sigma do not match within 1% relative tolerance.")
             Capcrossec_std_list.append((sigma, se, ci)) 
             Caprate_list.append(cap)
             Neq_list.append(neq) 
-        sigmas = np.array([s[0] for s in Capcrossec_std_list])
-        ses = np.array([s[1] for s in Capcrossec_std_list])
-        cis = np.array([s[2] for s in Capcrossec_std_list])
-        cap_crossec = np.sum(sigmas)
+        sigmas = np.array([s[0] for s in Capcrossec_std_list])  # [au^2]
+        ses = np.array([s[1] for s in Capcrossec_std_list])  # [au^2]
+        cap_crossec = np.sum(sigmas)  # [au^2]
         # print(f" Total capture crossection: {cap_crossec}")
-        caprate, cap_se, cap_ci = calc.rate_and_error(Caprate_list, sigmas, ses, conf=percentile) 
-        total_cap_rate, total_cap_err, ci68, ci95, alpha, qvals = calc.integrated_rate_and_error(v_inf_au_yr, caprate, cap_se, n_gl=100, q_vals=[0.025, 0.5, 0.975])
+        caprate, cap_se, cap_ci = calc.rate_and_error(Caprate_list, sigmas, ses, conf=percentile)  # [au^2], [au^2], [au^2]
+        total_cap_rate, total_cap_err, ci68, ci95, alpha, qvals = calc.integrated_rate_and_error(v_inf_au_yr, caprate, cap_se, n_gl=100, q_vals=[0.025, 0.5, 0.975])  # [au^3/yr], [au^3/yr], [au^3/yr], [au^3/yr], [au/yr], [au^2]
         
         if not np.isclose(total_cap_rate, Caprate_tot, rtol=0.01):
             print(f"Warning: Integrated capture rate {total_cap_rate:.2e} does not match catalog's capture_rate_gl {Caprate_tot:.2e} within 1% relative tolerance.")
@@ -1394,7 +1369,7 @@ class Analysis:
             "bound_neq_err": error_neq_bound,
         }
     
-    def get_error_ci_summary(self, percentile=0.95, required_n=False):
+    def get_error_ci_summary(self, percentile=0.95):
         catalog = self.results_dictionary
         errors = catalog['errors']
         if errors['percentile'] != percentile:
@@ -1404,7 +1379,6 @@ class Analysis:
             print(f"Using pre-calculated errors from catalog for percentile {percentile}.")
 
         # print(f"Error margin summary for percentile {percentile*100}% confidence interval:")
-        v_keys = catalog.get('v_keys', [])
         z_score = norm.ppf(0.5 + percentile / 2)
         # for v in v_keys:
 
@@ -1440,7 +1414,7 @@ class Analysis:
         # print(f"Propagated error margin across all v bins relative for 1000 samples ({percentile*100}% CI) = {Neq_error_marigin_propogated_percent:.2f}% ; metric with ci = {Neq_tot:.2e} +/- {Neq_error_marigin_propogated:.2e} \n")
         # print(f"Propagated error margin across all v bins relative for 1000 samples ({percentile*100}% CI) = {Caprate_error_marigin_propogated_percent:.2f}% ; metric with ci = {Caprate_tot:.2e} +/- {Caprate_error_marigin_propogated:.2e} \n")
 
-    def _get_Neq_at_r_f(self, catalog, ri=None, rf=8, num_points=100):
+    def _get_Neq_at_r_f(self, catalog, ri=None, rf=8, num_points=100):  # [kpc] ri and rf
         """
         Compute total Neq across all v bins for a range of PBH fractions.
         Returns a dict of PBH fraction to total Neq.
@@ -1463,23 +1437,23 @@ class Analysis:
         pbh_fractions = [bounds_result['min_fraction'], 1e0]
         # used_bounds_mode = True
         
-        total_Neq = catalog.get('total_occurrences_gl', {}).get('total_systems_neq_gl', None)
-        total_Neq_kpc3 = (total_Neq * u.au**3).to(u.kpc**3)  # convert total Neq to number per kpc^3
-        range_kpc3, number_density_in_range_kpc3 = self._get_pbh_number_density_r(catalog, ri=ri, rf=rf, num_points=num_points)
+        total_Neq = catalog.get('total_occurrences_gl', {}).get('total_systems_neq_gl', None)  # [au^3]
+        total_Neq_kpc3 = (total_Neq * u.au**3).to(u.kpc**3)  # [kpc^3]
+        range_kpc3, number_density_in_range_kpc3 = self._get_pbh_number_density_r(catalog, ri=ri, rf=rf, num_points=num_points)  # [kpc], [kpc^-3]
         d = {'total_Neq_kpc3': total_Neq_kpc3.value, 'range_kpc3': range_kpc3, 'number_density_in_range_kpc3': number_density_in_range_kpc3.value}
         
         for i, f in enumerate(pbh_fractions):
-            pbh_number_density = number_density_in_range_kpc3 * f  # in number/kpc^3
-            neq_range = total_Neq_kpc3 * pbh_number_density  # total Neq scaled by PBH number density
+            pbh_number_density = number_density_in_range_kpc3 * f  # [kpc^-3]
+            neq_range = total_Neq_kpc3 * pbh_number_density  # [dimensionless]
             if i == 0:
-                d[f'Neq_pbh_f_bound'] = neq_range.value
+                d['Neq_pbh_f_bound'] = neq_range.value
                 d['bound_fraction'] = f
             else:
-                d[f'Neq_pbh_f_full'] = neq_range.value
+                d['Neq_pbh_f_full'] = neq_range.value
                 d['full_fraction'] = f
         return d
     
-    def update_Neq_at_r_f(self, pbh_fraction, ri=None, rf=8.0, num_points=100):
+    def update_Neq_at_r_f(self, pbh_fraction, ri=None, rf=8.0, num_points=100):  # [kpc] ri and rf
         """
         Update catalog with Neq at a specific PBH fraction.
         """
@@ -1498,30 +1472,29 @@ class Analysis:
         param num_points: number of points to sample across the radius range
         """
         if ri is not None:
-            radii = np.linspace(ri, rf, num_points)
+            radii = np.linspace(ri, rf, num_points)  # [kpc]
         else:
-            radii = rf
-        dm_densities = calc.dm_density_profile_milkyway(radii)  # in M_sun/kpc^3
-        mpbh = (catalog['mC'] * u.kg).to(u.M_sun)  # default to 1e-16 M_sun if not specified
-        n_pbh = dm_densities / mpbh  # in number/kpc^3
+            radii = rf  # [kpc]
+        dm_densities = calc.dm_density_profile_milkyway(radii)  # [M_sun/kpc^3]
+        mpbh = (catalog['mC'] * u.kg).to(u.M_sun)  # [M_sun]
+        n_pbh = dm_densities / mpbh  # [kpc^-3]
         return radii, n_pbh
 
 
-    def _get_pbh_number_density_local(self, catalog, pbh_fraction, r=8.0):
+    def _get_pbh_number_density_local(self, catalog, pbh_fraction, r=8.0):  # [kpc] r
         """
         Compute total PBH number densities across all v bins.
         Default DM density is in M_sun/au^3 for number density calculation.
         """
-        dm_density_at_r = calc.density_profile_milkyway_nfw(r)  # in M_sun/kpc^3
-        dm_density_at_r_au3 = dm_density_at_r.to(u.M_sun / u.au**3)  # convert to M_sun/au^3
-        pbh_density = dm_density_at_r * pbh_fraction  # in M_sun/kpc^3
+        dm_density_at_r = calc.density_profile_milkyway_nfw(r)  # [M_sun/kpc^3]
+        pbh_density = dm_density_at_r * pbh_fraction  # [M_sun/kpc^3]
         for o in catalog.get('total_occurrences_gl', {}).keys():
             if o.startswith('total_systems_neq'):
                 neq = catalog['total_occurrences_gl'][o]
-                mpbh = (catalog['mC'] * u.kg).to(u.M_sun)  # default to 1e-16 M_sun if not specified
-                n_pbh = pbh_density  / mpbh  # in number/au^3
-                n_captured_pbh = neq * n_pbh  # total number of captured PBHs
-                catalog['total_occurrences_gl'][f'Neq_pbh_local'] = n_captured_pbh
+                mpbh = (catalog['mC'] * u.kg).to(u.M_sun)  # [M_sun]
+                n_pbh = pbh_density / mpbh  # [kpc^-3]
+                n_captured_pbh = neq * n_pbh  # [neq unit * kpc^-3]
+                catalog['total_occurrences_gl']['Neq_pbh_local'] = n_captured_pbh
 
     def get_pbh_fraction_bounds(self, catalog, bound_id, return_all_bounds=False):
         """
@@ -1560,16 +1533,16 @@ class Analysis:
             tools, mC_kg, bound_id, return_all_bounds, warn_on_error=True
         )
 
-    def _get_time_series(self, mc_npz, rebound_list, sampled_mc, masks):
+    def _get_time_series(self, rebound_list):
         """
         Compute averaged time series for a single v bin.
         Pure function: takes inputs, returns time series dict.
         """
 
-        semi_major_axis_averages = [float(np.mean(m['semi_major_axes'])) for m in rebound_list if np.size(m['semi_major_axes']) > 0]
+        semi_major_axis_averages = [float(np.mean(m['semi_major_axes'])) for m in rebound_list if np.size(m['semi_major_axes']) > 0]  # [au]
         eccentricity_averages = [float(np.mean(m['eccentricities'])) for m in rebound_list if np.size(m['eccentricities']) > 0]
-        orbital_period_averages = [float(np.mean(m['orbital_periods'])) for m in rebound_list if np.size(m['orbital_periods']) > 0]
-        lifetimes = [float(m['lifetime']) for m in rebound_list if 'lifetime' in m.files]
+        orbital_period_averages = [float(np.mean(m['orbital_periods'])) for m in rebound_list if np.size(m['orbital_periods']) > 0]  # [yr]
+        lifetimes = [float(m['lifetime']) for m in rebound_list if 'lifetime' in m.files]  # [yr]
 
         return {
             "semi_major_axis_averages": semi_major_axis_averages,
@@ -1656,9 +1629,9 @@ class Analysis:
             total_capture_count = catalog[k].get('n_captured', 0)
             total_sample_count = catalog[k].get('n_sampled', 0)
             try:
-                cross_section = catalog[k].get('sigma_MC_dsigma_m2')
+                cross_section = catalog[k].get('sigma_MC_dsigma_m2')  # [m^2]
             except KeyError:
-                cross_section = catalog[k].get('sigma_MC_dsigma_au2')
+                cross_section = catalog[k].get('sigma_MC_dsigma_au2')  # [au^2]
             sampled_capture_count = catalog[k].get('sampled_capture_count', 0)
             checks = catalog[k].get('checks', {})
             print(
@@ -2007,7 +1980,7 @@ class Analysis:
 
         if sp is not None and metric_name in sp:
             value = sp[metric_name]
-            print(f'✓ Found in analysis_dict')
+            print('✓ Found in analysis_dict')
             return value
         an_entry = sp[v_key]
         mc = an_entry.get('mc')
@@ -2019,7 +1992,7 @@ class Analysis:
         # 0) Direct entry check
         if metric_name in an_entry:
             value = an_entry[metric_name]
-            print(f'✓ Found in an_entry')
+            print('✓ Found in an_entry')
             return value
 
         # 1) Rebound entries (returns list of arrays)
@@ -2043,18 +2016,18 @@ class Analysis:
         # 3) Occurrences
         if oc is not None and metric_name in oc:
             value = oc[metric_name]
-            print(f'✓ Found in occurrences')
+            print('✓ Found in occurrences')
             return value
         
         # 4) Termination counts
         if tc is not None and metric_name in tc:
             value = tc[metric_name]
-            print(f'✓ Found in termination_counts')
+            print('✓ Found in termination_counts')
             return value
         # 5) Sampled MC
         if smc is not None and metric_name in smc:
             value = smc[metric_name]
-            print(f'✓ Found in sampled_mc')
+            print('✓ Found in sampled_mc')
             return value
         
 
@@ -2292,7 +2265,7 @@ class Analysis:
         event_observed = 0 : still alive when integration ended
         """
 
-        times = []
+        times = []  # [yr]
         events = []
 
         for entry in rebound_list:
@@ -2300,7 +2273,7 @@ class Analysis:
             if "lifetime" not in entry.files:
                 continue
 
-            lifetime = float(np.asarray(entry["lifetime"]).item())
+            lifetime = float(np.asarray(entry["lifetime"]).item())  # [yr]
 
             if not np.isfinite(lifetime) or lifetime <= 0:
                 continue
@@ -2350,7 +2323,7 @@ class Analysis:
                     continue
 
         return (
-            np.asarray(times, dtype=float),
+            np.asarray(times, dtype=float),  # [yr]
             np.asarray(events, dtype=int),
         )
 
@@ -2360,7 +2333,7 @@ class Analysis:
         from lifelines import KaplanMeierFitter
         from lifelines.utils import restricted_mean_survival_time
 
-        times, events = self._get_survival_data(rebound_list)
+        times, events = self._get_survival_data(rebound_list)  # [yr], dimensionless
 
         if len(times) == 0:
             return None, None
@@ -2371,7 +2344,7 @@ class Analysis:
             event_observed=events,
         )
 
-        mean_lifetime = restricted_mean_survival_time(
+        mean_lifetime = restricted_mean_survival_time(  # [yr]
             kmf,
             t=self.tau_max,
         )

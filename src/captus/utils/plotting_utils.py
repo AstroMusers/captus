@@ -1,11 +1,10 @@
 import numpy as np
 import pandas as pd
-from itertools import groupby
-from operator import itemgetter
 import re
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FormatStrFormatter
 from captus.utils.formatting import sci_notation_latex
+from tdpy.time_series import contiguous_index_groups
 
 plt.rcParams['text.usetex'] = True
 plt.rcParams.update({'font.family': 'serif', 'font.size': 12, 'axes.labelsize': 12, 'axes.titlesize': 12,
@@ -35,10 +34,7 @@ def find_longest_stable(stable_mask, SA, T):
     stable_indices = np.where(stable_mask)[0]
 
     # Group into contiguous stable segments
-    segments = []
-    for k, g in groupby(enumerate(stable_indices), lambda x: x[0] - x[1]):
-        group = list(map(itemgetter(1), g))
-        segments.append(group)
+    segments = contiguous_index_groups(stable_indices)
 
     if not segments:
         return None, None, None, None  # no stable region found
@@ -49,8 +45,8 @@ def find_longest_stable(stable_mask, SA, T):
     longest_mask[longest_segment] = True
 
     # Stats
-    start_time = T[longest_segment[0]]
-    end_time = T[longest_segment[-1]]
+    start_time = T[longest_segment[0]]  # [same unit as T]
+    end_time = T[longest_segment[-1]]  # [same unit as T]
     mean_a = np.mean(SA[longest_segment])
 
     return longest_mask, mean_a, start_time, end_time
@@ -74,8 +70,7 @@ def get_stable_regions(stable_mask, T):
         return 0, 0, []
 
     segments = []
-    for k, g in groupby(enumerate(indices), lambda x: x[0]-x[1]):
-        group = list(map(itemgetter(1), g))
+    for group in contiguous_index_groups(indices):
         start, end = group[0], group[-1]
         duration = T[end] - T[start]
         segments.append((T[start], T[end], duration))
@@ -88,11 +83,11 @@ def get_stable_regions(stable_mask, T):
 
 format_to_1sf = FormatStrFormatter("%.1g")
 
-def rescale_ticks(x, pos):
+def rescale_ticks(x, _pos):
     """Rescale ticks to percentage format."""
     return f"{x * 100:.1f}" 
 
-def format_func(value, tick_number):
+def format_func(value, _tick_number):
     """Format function for matplotlib ticks to handle special cases."""
     if value == 0:
         return "0"
@@ -107,7 +102,7 @@ def format_func(value, tick_number):
     else:
         return r"${0:.0f}\pi$".format(value / np.pi)
     
-def log_tick_formatter(val, pos=None):
+def log_tick_formatter(val, _pos=None):
         """Format log scale ticks as decimal numbers"""
         val_linear = 10**val
         if 10 > val_linear >= 1:
@@ -123,7 +118,7 @@ def log_tick_formatter(val, pos=None):
         else:
             return sci_notation_latex(val)
         
-def myLogFormat(y,pos):
+def myLogFormat(y, _pos):
     # Find the number of decimal places required
     decimalplaces = int(np.maximum(-np.log10(y),0))     # =0 for numbers >=1
     # Insert that number into a format string

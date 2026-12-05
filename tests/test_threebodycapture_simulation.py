@@ -37,6 +37,26 @@ def test_build_tasks_expands_v_inf_grid(dummy_configuration_class):
     assert all(task[0] is config for task in tasks)
 
 
+def test_mc_worker_accepts_task_builder_tuple(monkeypatch, dummy_configuration_class):
+    config = dummy_configuration_class(seed_base=4321, v_inf_grid=(5.0,))
+    calls = {}
+
+    class DummyMonteCarloSimulation:
+        def __init__(self, configuration, rng, verbose):
+            calls["configuration"] = configuration
+            calls["verbose"] = verbose
+
+        def run_monte_carlo_simulation(self, v_inf):
+            calls["v_inf"] = v_inf
+            return v_inf
+
+    monkeypatch.setattr(tb_mod.MCi, "MonteCarloSimulation", DummyMonteCarloSimulation)
+    task = ThreeBodyCapture([config])._build_tasks()[0]
+
+    assert tb_mod._mc_worker(task) == 5.0
+    assert calls == {"configuration": config, "verbose": False, "v_inf": 5.0}
+
+
 def test_run_simulation_with_fake_pool(monkeypatch, dummy_configuration_class, dummy_pool):
     capture = ThreeBodyCapture([dummy_configuration_class(seed_base=999, v_inf_grid=(11.0, 22.0))])
     pools = []

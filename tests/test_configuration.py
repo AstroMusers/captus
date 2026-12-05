@@ -37,6 +37,36 @@ def test_unknown_system_requires_a_configuration_file():
         Configuration(name="UnknownSystem", seed=3)
 
 
+@pytest.mark.parametrize('period_type', [float, pytest.param('float32', id='float32'), pytest.param('float64', id='float64')])
+def test_preview_reuses_seconds_per_day(period_type, monkeypatch, capsys):
+    import numpy as np
+    from unittest.mock import Mock
+    from captus.three_body_capture.configurations import configuration as module
+    from tdpy.astro import seconds_per_day
+
+    period_type = getattr(np, period_type) if isinstance(period_type, str) else period_type
+    period = period_type(123456.75)  # [s]
+    configuration = Configuration.__new__(Configuration)
+    configuration.name, configuration.seed = 'test', 3
+    configuration.system_param_dict = {'mA': 1e30, 'mB': 1e27, 'mC': 1e20, 'aB': 1e11,
+                                       'rB': 1e8, 'eB': .05, 'vB': 13000., 'epsilon': .1}
+    monkeypatch.setattr(module.calc, 'orbital_period', lambda *args: period)
+    monkeypatch.setattr(module.calc, 'hill_radius', lambda *args: 1e9)
+    monkeypatch.setattr(module.calc, 'v_esc', lambda *args: 60000.)
+    monkeypatch.setattr(module.calc, 'r_close', lambda *args: 1e8)
+    monkeypatch.setattr(module.calc, 'schwarzchild_radius', lambda *args: 1.)
+    monkeypatch.setattr(module, 'seconds_per_day', lambda: float(3600 * 24))
+    configuration.print_preview()
+    expected = capsys.readouterr().out
+    shared = Mock(wraps=seconds_per_day)
+    monkeypatch.setattr(module, 'seconds_per_day', shared)
+    configuration.print_preview()
+    actual = capsys.readouterr().out
+    assert actual == expected
+    assert f'Orbital period of B: {period / (3600 * 24)} days' in actual
+    shared.assert_called_once_with()
+
+
 def test_loads_custom_configuration_file():
     config_file = (
         Path(__file__).parents[1]

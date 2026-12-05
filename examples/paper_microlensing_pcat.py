@@ -15,27 +15,29 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.special import expit
-from tdpy.verbosity import print
+from tdpy.time_units import minutes_per_day
 from tdpy.verbosity import print
 
 from pcat.diagnostics import posterior_convergence
 from pcat.fixed import sample_fixed_chains
+from pcat.likelihood import gaussian_log_likelihood
 
 
 EXAMPLE_DIRECTORY = Path(__file__).resolve().parent
 OUTPUT_DIRECTORY = EXAMPLE_DIRECTORY / "visuals" / "paper_microlensing_pcat"
 SURVEY_DURATION = 72.0  # [day]
-ROMAN_CADENCE = 15.0 / 1440.0  # [day]
+ROMAN_CADENCE = 15.0 / minutes_per_day()  # [day]
 PHOTOMETRIC_UNCERTAINTY = 0.01  # [relative flux]
-INJECTED_BASE = np.array([36.0, 0.13, 24.0, 1.0, 0.0])
-INJECTED_COMPANION = np.array([-3.0, np.log10(1.15), 68.0])
+SYSTEMATIC_UNCERTAINTY_FLOOR = 0.003  # [relative flux]
+INJECTED_BASE = np.array([36.0, 0.13, 24.0, 1.0, 0.0])  # [day, dimensionless, day, relative flux, relative flux]
+INJECTED_COMPANION = np.array([-3.0, np.log10(1.15), 68.0])  # [log10(q), log10(s), deg]
 BASE_BOUNDS = np.array([[30.0, 42.0], [0.04, 0.5], [12.0, 45.0], [0.7, 1.3], [-0.2, 0.2]])
-INJECTED_CARTESIAN = np.array([
+INJECTED_BINARY_PARAMETERS = np.array([
     INJECTED_COMPANION[0],
-    1.15 * np.cos(np.deg2rad(INJECTED_COMPANION[2])),
-    1.15 * np.sin(np.deg2rad(INJECTED_COMPANION[2])),
-])
-COMPANION_BOUNDS = np.array([[-4.0, -2.0], [-1.5, 1.5], [-1.5, 1.5]])
+    1.15**2,
+    INJECTED_COMPANION[2],
+])  # [log10(q), dimensionless, deg]
+COMPANION_BOUNDS = np.array([[-4.0, -2.0], [0.5**2, 1.5**2], [0.0, 360.0]])
 MODEL_PRIOR_ODDS = 0.5
 
 
@@ -49,21 +51,21 @@ def _mulens_model_module():
 
 def _predict_flux(mulens_model, time: np.ndarray, parameters: np.ndarray, binary: bool) -> np.ndarray:
     lens_parameters = {
-        "t_0": float(INJECTED_BASE[0]),
-        "u_0": float(INJECTED_BASE[1]),
-        "t_E": float(INJECTED_BASE[2]),
+        "t_0": float(parameters[0]),
+        "u_0": float(parameters[1]),
+        "t_E": float(parameters[2]),
     }
     if binary:
-        separation = float(np.hypot(parameters[3], parameters[4]))
+        separation = float(np.sqrt(parameters[6]))
         if not 0.5 <= separation <= 1.5:
             return np.full(time.shape, np.nan)
         lens_parameters.update(
-            q=10.0 ** float(parameters[2]),
+            q=10.0 ** float(parameters[5]),
             s=separation,
-            alpha=float(np.rad2deg(np.arctan2(parameters[4], parameters[3])) % 360.0),
+            alpha=float(parameters[7]),
         )
     magnification = mulens_model.Model(lens_parameters).get_magnification(time)
-    return float(parameters[0]) * magnification + float(parameters[1])
+    return float(parameters[3]) * magnification + float(parameters[4])
 
 
 def _log_likelihood(parameters: np.ndarray, state: dict[str, object]) -> float:
@@ -76,19 +78,38 @@ def _log_likelihood(parameters: np.ndarray, state: dict[str, object]) -> float:
         return -np.inf
     if not np.isfinite(model).all():
         return -np.inf
-    residual = (state["flux"] - model) / state["uncertainty"]
-    return float(-0.5 * np.sum(residual**2))
+    return float(gaussian_log_likelihood(state["flux"], model, state["uncertainty"]))
 
 
-def _simulate_data(mulens_model, time: np.ndarray) -> dict[str, np.ndarray]:
+def _scaled_log_likelihood(values: np.ndarray, state: dict[str, object]) -> float:
+    parameters = state["parameter_minima"] + values * state["parameter_spans"]
+    return _log_likelihood(parameters, state)
+
+
+def _simulate_data(
+    mulens_model, time: np.ndarray
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     random = np.random.default_rng(814)
-    noise = random.normal(0.0, PHOTOMETRIC_UNCERTAINTY, time.size)
-    binary_parameters = np.concatenate((INJECTED_BASE[3:], INJECTED_CARTESIAN))
-    single_parameters = INJECTED_BASE[3:].copy()
-    return {
-        "binary injection": _predict_flux(mulens_model, time, binary_parameters, True) + noise,
-        "single-lens null": _predict_flux(mulens_model, time, single_parameters, False) + noise,
+    binary_parameters = np.concatenate((INJECTED_BASE, INJECTED_BINARY_PARAMETERS))
+    single_parameters = INJECTED_BASE.copy()
+    binary_flux = _predict_flux(mulens_model, time, binary_parameters, True)
+    noiseless = {
+        "binary injection": binary_flux,
+        "single-lens null": _predict_flux(mulens_model, time, single_parameters, False),
     }
+    standard_noise = random.normal(size=time.size)
+    uncertainties = {
+        case: np.sqrt(
+            SYSTEMATIC_UNCERTAINTY_FLOOR**2
+            + PHOTOMETRIC_UNCERTAINTY**2 * np.maximum(flux, 0.0)
+        )
+        for case, flux in noiseless.items()
+    }
+    data = {
+        case: flux + standard_noise * uncertainties[case]
+        for case, flux in noiseless.items()
+    }
+    return data, uncertainties
 
 
 def _display_output_path(path: Path) -> str:
@@ -110,37 +131,43 @@ def _fit_model(
     evidence_samples: int,
     seed: int,
 ) -> dict[str, object]:
-    names = ("source_flux", "blend_flux")
-    flux_bounds = BASE_BOUNDS[3:]
-    minima = flux_bounds[:, 0]
-    maxima = flux_bounds[:, 1]
-
-    initial = INJECTED_BASE[3:].copy()
+    names = ("t_0_day", "u_0", "t_E_day", "source_flux", "blend_flux")
+    minima = BASE_BOUNDS[:, 0].copy()
+    maxima = BASE_BOUNDS[:, 1].copy()
     if binary:
-        names += ("log10_q", "x_companion", "y_companion")
+        names += ("log10_q", "separation_squared", "position_angle_deg")
         minima = np.concatenate((minima, COMPANION_BOUNDS[:, 0]))
         maxima = np.concatenate((maxima, COMPANION_BOUNDS[:, 1]))
-        initial = np.concatenate((initial, INJECTED_CARTESIAN))
-    proposal_scales = np.array([0.08, 0.08] + ([0.05, 0.05, 0.05] if binary else []))
-    proposal_correlation = np.eye(len(names))
-    proposal_correlation[0, 1] = proposal_correlation[1, 0] = -0.7
-    state = {
+    parameter_spans = maxima - minima
+    initial_parameters = INJECTED_BASE.copy()
+    if binary:
+        initial_parameters = np.concatenate((initial_parameters, INJECTED_BINARY_PARAMETERS))
+    scaled_state = {
         "time": time,
         "flux": flux,
         "uncertainty": uncertainty,
         "binary": binary,
+        "parameter_minima": minima,
+        "parameter_spans": parameter_spans,
     }
-    chain, log_probability, evidence, sampler_state = sample_fixed_chains(
-        state,
-        _log_likelihood,
+    proposal_scales = np.array([0.08] * (len(names)))
+    proposal_correlation = np.eye(len(names))
+    proposal_correlation[3, 4] = proposal_correlation[4, 3] = -0.7
+    scaled_chain, log_probability, evidence, sampler_state = sample_fixed_chains(
+        scaled_state,
+        _scaled_log_likelihood,
         None,
         names,
         ["self"] * len(names),
-        minima,
-        maxima,
         np.zeros(len(names)),
         np.ones(len(names)),
-        np.repeat(initial[None, :], chains, axis=0),
+        np.zeros(len(names)),
+        np.ones(len(names)),
+        np.repeat(
+            ((initial_parameters - minima) / parameter_spans)[None, :],
+            chains,
+            axis=0,
+        ),
         chains,
         samples,
         burn,
@@ -152,6 +179,7 @@ def _fit_model(
         typeseed=seed,
         proposal_scales=proposal_scales,
         proposal_correlation=proposal_correlation,
+        proposal_blocks=((3, 4),),
         probpropblock=0.2,
         probdemc=0.25,
         booladaptstdp=True,
@@ -161,6 +189,7 @@ def _fit_model(
         booldiag=False,
     )
     convergence = posterior_convergence(sampler_state)
+    chain = minima + scaled_chain * parameter_spans
     return {
         "chain": chain,
         "log_probability": log_probability,
@@ -169,6 +198,14 @@ def _fit_model(
             "converged": bool(convergence["converged"]),
             "max_rhat": float(convergence["max_rhat"]),
             "min_effective_sample_size": float(convergence["min_effective_sample_size"]),
+            "rhat_by_parameter": {
+                name: float(value)
+                for name, value in zip(names, np.ravel(convergence["rhat"]))
+            },
+            "effective_sample_size_by_parameter": {
+                name: float(value)
+                for name, value in zip(names, np.ravel(convergence["effective_sample_size"]))
+            },
         },
     }
 
@@ -199,7 +236,7 @@ def _plot_results(
         axis.errorbar(
             time,
             data[case],
-            yerr=uncertainty,
+            yerr=uncertainty[case],
             fmt=".",
             ms=2,
             lw=0.4,
@@ -235,7 +272,7 @@ def _plot_results(
     axes[1, 0].grid(False)
 
     for case, color in zip(cases, ("#167D8D", "#C14A36")):
-        log_mass_ratio = fits[case]["binary"]["chain"].reshape(-1, 5)[:, 2]
+        log_mass_ratio = fits[case]["binary"]["chain"].reshape(-1, 8)[:, 5]
         axes[1, 1].hist(log_mass_ratio, bins=28, histtype="step", lw=1.3, color=color, label=case)
     axes[1, 1].axvline(INJECTED_COMPANION[0], color="#D29B3D", ls="--", lw=1.2, label="Injected q")
     axes[1, 1].set_xlabel(r"$\log_{10} q$")
@@ -301,9 +338,8 @@ def main() -> int:
         np.linspace(0.0, SURVEY_DURATION, 121)
         if arguments.smoke
         else np.arange(0.0, SURVEY_DURATION, ROMAN_CADENCE)
-    )
-    data = _simulate_data(mulens_model, time)
-    uncertainty = np.full(time.size, PHOTOMETRIC_UNCERTAINTY)
+    )  # [day]
+    data, uncertainties = _simulate_data(mulens_model, time)
     fits: dict[str, dict[str, dict[str, object]]] = {}
     comparisons: dict[str, dict[str, float]] = {}
     for case_index, (case, flux) in enumerate(data.items()):
@@ -311,7 +347,7 @@ def main() -> int:
             model_name: _fit_model(
                 time,
                 flux,
-                uncertainty,
+                uncertainties[case],
                 binary=model_name == "binary",
                 chains=chains,
                 samples=samples,
@@ -327,9 +363,11 @@ def main() -> int:
     figure_path = arguments.output_directory / "paper_microlensing_pcat.png"
     data_path = arguments.output_directory / "paper_microlensing_pcat.npz"
     summary_path = arguments.output_directory / "paper_microlensing_pcat.json"
-    _plot_results(mulens_model, time, data, uncertainty, fits, comparisons, figure_path)
+    _plot_results(mulens_model, time, data, uncertainties, fits, comparisons, figure_path)
 
-    arrays: dict[str, np.ndarray] = {"time_day": time, "uncertainty": uncertainty}
+    arrays: dict[str, np.ndarray] = {"time_day": time}
+    for case, uncertainty in uncertainties.items():
+        arrays[f"{case.replace(' ', '_')}_uncertainty"] = uncertainty
     for case in data:
         key = case.replace(" ", "_")
         arrays[f"{key}_flux"] = data[case]
@@ -342,19 +380,28 @@ def main() -> int:
 
     summary = {
         "analysis": "synthetic binary-microlensing model comparison",
-        "photometry": "relative flux with independent Gaussian errors",
+        "photometry": "relative flux with epoch-independent heteroscedastic Gaussian errors; per-case photon-noise scaling plus a systematic floor, not a Roman instrument noise model",
+        "paired_noise": "the two scenarios share standard-normal draws; each scales them by its own flux-dependent uncertainty",
         "survey_duration_day": SURVEY_DURATION,
         "cadence_minutes": 15.0 if time.size > 1000 else None,
         "number_epochs": int(time.size),
+        "sampling_description": (
+            "72-day, 15-minute cadence"
+            if time.size > 1000
+            else "121 evenly spaced smoke-test epochs over 72 days; not the Roman cadence"
+        ),
         "photometric_uncertainty": PHOTOMETRIC_UNCERTAINTY,
+        "systematic_uncertainty_floor": SYSTEMATIC_UNCERTAINTY_FLOOR,
         "fixed_event_trajectory": {
             "t_0_day": float(INJECTED_BASE[0]),
             "u_0": float(INJECTED_BASE[1]),
             "t_E_day": float(INJECTED_BASE[2]),
         },
-        "model_comparison_conditioned_on_trajectory": True,
+        "sampled_event_parameters": ["t_0_day", "u_0", "t_E_day"],
+        "model_comparison_conditioned_on_trajectory": False,
         "injected_mass_ratio": float(10.0 ** INJECTED_COMPANION[0]),
-        "binary_prior": "log10(q) uniform [-4,-2], projected companion coordinates uniform [-1.5,1.5] with 0.5 <= s <= 1.5",
+        "sampler_initialization": "chains start at the known synthetic injection; all event and companion parameters remain free within the prior bounds",
+        "binary_prior": "log10(q) uniform [-4,-2], squared projected separation uniform [0.25,2.25], and position angle uniform [0,360) degrees; uniform in projected area for 0.5 <= s <= 1.5",
         "model_prior_odds_binary_to_single": MODEL_PRIOR_ODDS,
         "MulensModel_version": version("MulensModel"),
         "PCAT_sampler": "pcat.fixed.sample_fixed_chains",
@@ -374,7 +421,9 @@ def main() -> int:
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     for case in data:
         probability = comparisons[case]["posterior_probability_binary"]
-        print(f"{case}: PCAT posterior P(binary lens)={probability:.3f}")
+        converged = all(fit["convergence"]["converged"] for fit in fits[case].values())
+        result_status = "" if converged else " (unconverged; exploratory only)"
+        print(f"{case}: PCAT posterior P(binary lens)={probability:.3f}{result_status}")
     return 0
 
 

@@ -1,12 +1,12 @@
-import numpy as np
+from tdpy.plotting import decimal_exponent
 
 
-def sci_notation_latex(value, pos=None):
+def sci_notation_latex(value, _pos=None):
     """Format a number for a LaTeX-rendered scientific-notation label."""
     if value == 0:
         return "0"
 
-    exponent = int(np.floor(np.log10(abs(value))))
+    exponent = decimal_exponent(value)
     coefficient = value / 10**exponent
     if abs(coefficient - 1.0) < 1e-3:
         return r"10$^{{{}}}$".format(exponent)

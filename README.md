@@ -1,5 +1,5 @@
 # captus
-Captus follows two ways a primordial black hole (PBH) can become bound to a star. Gravitational waves can carry energy away during a close neutron-star encounter. In a three-body encounter around a main-sequence star, the other bodies redistribute the orbital energy. We use Captus to calculate capture rates and follow the systems that survive.
+Captus studies gravitational capture, from primordial black holes (PBHs) becoming bound to stars to the formation of binary planets. Gravitational waves can carry energy away during a close neutron-star encounter with a PBH. Three-body encounters can redistribute orbital energy and leave a bound pair. We use Captus to calculate capture rates and follow the resulting systems.
 
 For the three-body channel, we use the N-body integrator REBOUND. The gravitational-wave module handles the separate two-body route around compact stars.
 
@@ -28,16 +28,20 @@ a_fs = G m / (3 sigma^2)
 
 Here `n` is the number density of each equal-mass planet population, `sigma` is their shared one-dimensional velocity dispersion, and `chi1` must be at least 10. The fit describes hard binaries with `a_max <= a_fs`. Its assumptions exclude wide binaries, unequal masses, finite-size collisions, and cluster evolution.
 
-Install PCAT for posterior inference on the Poisson rate normalization.
+Install PCAT for posterior inference on a Poisson count with an explicit rate
+normalization, fixed survival fraction, fixed detection efficiency, and fixed
+background expectation. These selection terms are scenario inputs rather than
+measured population properties.
 
 ```bash
 python -m pip install -e '.[inference]'
 ```
 
 The notebook `notebooks/binary_planet_three_body_capture.ipynb` walks through
-the rate calculation and PCAT posterior with synthetic counts. A rate for a
-real planet population would also depend on survey selection, binary disruption,
-and contamination.
+the rate calculation and PCAT posterior with synthetic counts drawn from those
+assumed selection terms. Applying the model to a real planet population requires
+an independently supported survival model, survey selection function, and
+contamination estimate.
 
 ## Installation
 

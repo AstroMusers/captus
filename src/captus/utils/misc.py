@@ -1,11 +1,15 @@
-import os
 import pytextable as ptx
 import numpy as np
-import astropy.constants as const
 import pandas as pd
 import captus.utils.calculations as calc
 from captus.utils.formatting import sci_notation_latex
 from captus.paths import get_repository_path
+
+from tdpy.numerics import bin_centers_from_edges
+from tdpy.plotting import decimal_exponent
+from tdpy.serialization import write_pickle
+from tdpy.stellar import kilograms_to_solar_masses
+from tdpy.statistics import maxwellian_component_dispersion
 
 
 def format_duration(seconds: float) -> str:
@@ -43,7 +47,7 @@ def create_analysis_latex_table(analysis_list, rows, row_labels, ci_lists=None, 
         raise ValueError('cols_labels length must match analysis_list length')
     if cols_labels is None:
         cols_labels = [
-            fr'{sci_notation_latex(analysis.results_dictionary["mC"] / const.M_sun.value)} M$_{{\odot}}$'
+            fr'{sci_notation_latex(kilograms_to_solar_masses(analysis.results_dictionary["mC"]))} M$_{{\odot}}$'
             for analysis in analysis_list
         ]
     rows_data = []
@@ -92,7 +96,7 @@ def round_uncertainty_and_value(value, error, sig_figs_err=None, sc_notation=Fal
 
     if error == 0:
         if sc_notation:
-            exponent = int(np.floor(np.log10(abs(value)))) if value != 0 else 0
+            exponent = decimal_exponent(value) if value != 0 else 0
             scaled_value = value / 10**exponent
             return f"{scaled_value:.3g}", "0", exponent
         return f"{value:.3g}", "0"
@@ -103,7 +107,7 @@ def round_uncertainty_and_value(value, error, sig_figs_err=None, sc_notation=Fal
     # Scientific notation branch
     if sc_notation:
         # Use exponent of the value, so value looks like 2.10 rather than 0.06
-        exponent = int(np.floor(np.log10(abs(value)))) if value != 0 else int(np.floor(np.log10(abs(error))))
+        exponent = decimal_exponent(value) if value != 0 else decimal_exponent(error)
 
         scale = 10**exponent
         value_scaled = value / scale
@@ -137,7 +141,7 @@ def round_uncertainty_and_value(value, error, sig_figs_err=None, sc_notation=Fal
 
     return val_str, err_str
    
-def create_analysis_pandas_table(analysis_list, rows, row_labels, decimal_places=[2,3], symmetric_errors=False, ci_list=None, qval_list=None, err_list=None, err_sigma=1.96, average_columns=False, skip_columns=None, unit_change=None, sc_notation=None, ci_unit_change=None, cols_labels=None, filename=None):
+def create_analysis_pandas_table(analysis_list, rows, row_labels, ci_list=None, qval_list=None, err_list=None, err_sigma=1.96, average_columns=False, skip_columns=None, unit_change=None, sc_notation=None, ci_unit_change=None, cols_labels=None):
     """
     Create a LaTeX table from the catalog data using pytextable.
     - cols: list of column names (keys in catalog[v]['occurrences'])
@@ -149,41 +153,31 @@ def create_analysis_pandas_table(analysis_list, rows, row_labels, decimal_places
     def round_to_sig_figs(x, sig_figs=1):
         if x == 0:
             return 0
-        return np.round(x, -int(np.floor(np.log10(abs(x)))) + (sig_figs - 1))
+        return np.round(x, -decimal_exponent(x) + (sig_figs - 1))
 
     averaged_columns_data = []
     averaged_columns_labels = []
-    # if decimal places is none, set it to minimal decimal places for each column
-    if decimal_places is None:
-        decimal_places = []
-        for v in rows:
-            max_decimals = 0
-            for l in analysis_list:
-                catalog = l.results_dictionary
-                if len(v) == 1:
-                    d = catalog[v[0]]
-                elif len(v) == 2:
-                    d = catalog[v[0]][v[1]]
-                elif len(v) == 3:
-                    d = catalog[v[0]][v[1]][v[2]]
-                decimals = -int(np.floor(np.log10(abs(d)))) + 1 if d != 0 else 0
-                max_decimals = min(max_decimals, decimals)
-            decimal_places.append(max_decimals)
     if cols_labels is None:
         cols_labels_list = []
         for k, l in enumerate(analysis_list):
             catalog = l.results_dictionary
-            labl = catalog['mC'] / const.M_sun.value
+            labl = kilograms_to_solar_masses(catalog['mC'])  # [M_sun]
             if average_columns and k in average_columns:
                 averaged_columns_labels.append(fr'{labl}')
                 if len(averaged_columns_labels) == len(average_columns):
-                    cols_labels_list.append(fr'Average of ' + ', '.join(averaged_columns_labels) + r' M$_{\odot}$')
+                    cols_labels_list.append(r'Average of ' + ', '.join(averaged_columns_labels) + r' M$_{\odot}$')
                     averaged_columns_labels.clear()
                 else:
                     continue
             else:
                 cols_labels_list.append(fr'{labl}')
         cols_labels = cols_labels_list
+    else:
+        cols_labels_list = cols_labels
+    if unit_change is None:
+        unit_change = [None] * len(rows)
+    if ci_unit_change is None:
+        ci_unit_change = [1] * len(rows)
     rows_data = []
     for unit_change, v, vl in zip(unit_change, rows, row_labels):
         row_data = []
@@ -263,12 +257,12 @@ def create_analysis_pandas_table(analysis_list, rows, row_labels, decimal_places
     table = pd.DataFrame(rows_data, columns=cols_labels_list, index=row_labels)
     return table  
 
-def get_MW_params(r=8.0):
+def get_MW_params(r=8.0):  # [kpc] r
     # Milky Way parameters
-    DM_density = calc.dm_density_profile_milkyway(r)
-    v_circ = calc.circular_velocity_milkyway(r)
-    DM_mass, DM_vel = calc.dark_matter_mass_and_velocity_milkyway(r)
-    DM_dispersion = v_circ / np.sqrt(2)  # Assuming isotropic velocity distribution
+    DM_density = calc.dm_density_profile_milkyway(r)  # [M_sun/kpc^3]
+    v_circ = calc.circular_velocity_milkyway(r)  # [km/s]
+    DM_mass, DM_vel = calc.dark_matter_mass_and_velocity_milkyway(r)  # [M_sun], [km/s]
+    DM_dispersion = maxwellian_component_dispersion(v_circ)  # [km/s] Isotropic velocity dispersion
     dictionary = {
         'DM_density': DM_density,
         'v_circ': v_circ,
@@ -279,7 +273,52 @@ def get_MW_params(r=8.0):
     return dictionary
 
 
-def get_integrated_Neq_and_params(analysis, r_array, dr, M_star=1.0, fraction=1.0, save=False):
+def _update_analyses_at_radius(analysis, radius, *, disable_bootstrap=False):
+    if isinstance(analysis, tuple):
+        updated = []
+        for first, second in zip(analysis[0], analysis[1]):
+            combined = first.merged_copy_for_error_analysis(second)
+            combined.update_results_dictionary(radius)
+            updated.append(combined)
+        return updated
+    updated = list(analysis) if not isinstance(analysis, list) else analysis.copy()
+    for item in updated:
+        if disable_bootstrap:
+            item.set_bootstrap(False)
+        item.update_results_dictionary(radius)
+    return updated
+
+
+def _radial_neq_values(analyses, *, include_density=False):
+    full, bound, density = [], [], []
+    for analysis in analyses:
+        full.append(analysis.results_dictionary['total_pbh_neq_n']['Neq_pbh_f_full'])
+        bound.append(analysis.results_dictionary['total_pbh_neq_n']['Neq_pbh_f_bound'])
+        if include_density:
+            density.append(analysis.results_dictionary['total_pbh_neq_n']['number_density_in_range_kpc3'])
+    return full, bound, density
+
+
+def _integrate_radial_neq(all_results, radii, count, reduce_values, *, include_stars=False):
+    fields = (('N_eq_full_stars', 'N_eq_full_stars_integrated'),
+              ('N_eq_pbh_bound_stars', 'Neq_pbh_bound_stars_integrated'),
+              ('N_eq_full_alike', 'N_eq_full_alike_integrated'),
+              ('N_eq_pbh_bound_alike', 'Neq_pbh_bound_alike_integrated'))
+    integrated = {}
+    for index in range(count):
+        if include_stars:
+            stars = np.array([all_results[radius]['N_stars_at_r'] for radius in radii])
+        arrays = [np.array([all_results[radius][field][index] for radius in radii]) for field, _ in fields]
+        reduced = [reduce_values(values) for values in arrays]
+        if include_stars:
+            total_stars = np.sum(stars)
+        integrated[index] = {output: value for (_, output), value in zip(fields, reduced)}
+        if include_stars:
+            integrated[index]['N_stars_total_integrated'] = total_stars
+    return integrated
+
+
+def get_integrated_Neq_and_params(analysis, r_array, dr, M_star=1.0, fraction=1.0, save=False):  # [kpc] r_array and dr, [M_sun] M_star
     
     """Calculate integrated N_eq for a range of radii and return a dictionary of results.
     
@@ -299,35 +338,21 @@ def get_integrated_Neq_and_params(analysis, r_array, dr, M_star=1.0, fraction=1.
         A dictionary containing the integrated N_eq values and corresponding parameters for each radius.
     """
     all_results = {}
-    for i, r in enumerate(r_array):
+    for i, r in enumerate(r_array):  # [kpc]
         r_dict = {}
-        a_list = []
-        if isinstance(analysis, tuple):
-            for a1, a2 in zip(analysis[0], analysis[1]):
-                combined = a1.merged_copy_for_error_analysis(a2)
-                combined.update_results_dictionary(r)
-                a_list.append(combined)
-        else:
-            # Create fresh list for each radius to avoid accumulation
-            a_list = list(analysis) if not isinstance(analysis, list) else analysis.copy()
-            for a in a_list:
-                a.update_results_dictionary(r)
+        a_list = _update_analyses_at_radius(analysis, r)
 
-        N_eq_full = []
-        Neq_pbh_bound = []
-        for a in a_list:
-            N_eq_full.append(a.results_dictionary['total_pbh_neq_n']['Neq_pbh_f_full'])
-            Neq_pbh_bound.append(a.results_dictionary['total_pbh_neq_n']['Neq_pbh_f_bound'])
+        N_eq_full, Neq_pbh_bound, _ = _radial_neq_values(a_list)
 
         # torus_volume_at_r = 2 * np.pi * r * np.pi * dr**2  # Volume of the cylindrical shell at radius r
         N_stars_at_r = calc.star_number_at_r(r, dr[i], M_star=M_star)
         N_alike_systems_at_r = calc.star_number_at_r(r, dr[i], M_star=M_star, fraction=fraction)
 
-        N_eq_full_stars = np.asarray(N_eq_full) * (N_stars_at_r/dr[i])  # Convert to number density by dividing by dr
-        Neq_pbh_bound_stars = np.asarray(Neq_pbh_bound) * (N_stars_at_r/dr[i])
+        N_eq_full_stars = np.asarray(N_eq_full) * (N_stars_at_r/dr[i])  # [kpc^-1]
+        Neq_pbh_bound_stars = np.asarray(Neq_pbh_bound) * (N_stars_at_r/dr[i])  # [kpc^-1]
 
-        N_eq_full_alike = np.asarray(N_eq_full) * (N_alike_systems_at_r/dr[i])
-        Neq_pbh_bound_alike = np.asarray(Neq_pbh_bound) * (N_alike_systems_at_r/dr[i])
+        N_eq_full_alike = np.asarray(N_eq_full) * (N_alike_systems_at_r/dr[i])  # [kpc^-1]
+        Neq_pbh_bound_alike = np.asarray(Neq_pbh_bound) * (N_alike_systems_at_r/dr[i])  # [kpc^-1]
 
         r_dict['N_eq_full'] = N_eq_full
         r_dict['N_eq_pbh_bound'] = Neq_pbh_bound
@@ -340,44 +365,19 @@ def get_integrated_Neq_and_params(analysis, r_array, dr, M_star=1.0, fraction=1.
 
         all_results[r] = r_dict
     
-    integrated_results = {}
-    # Now integrate N_eq over radius
-    # Instead of looping through all_results multiple times:
-    # Pre-extract the arrays you need
-    for i in range(len(a_list)):
-        integrated_results[i] = {}
-        N_eq_full_stars_array = np.array([all_results[r]['N_eq_full_stars'][i] for r in r_array])
-        Neq_pbh_bound_stars_array = np.array([all_results[r]['N_eq_pbh_bound_stars'][i] for r in r_array])
-        N_eq_full_alike_array = np.array([all_results[r]['N_eq_full_alike'][i] for r in r_array])
-        Neq_pbh_bound_alike_array = np.array([all_results[r]['N_eq_pbh_bound_alike'][i] for r in r_array])
-
-        # Then integrate once
-        N_eq_full_stars_integrated = calc.integrate_gauss_legendre(r_array, N_eq_full_stars_array)
-        Neq_pbh_bound_stars_integrated = calc.integrate_gauss_legendre(r_array, Neq_pbh_bound_stars_array)
-        N_eq_full_alike_integrated = calc.integrate_gauss_legendre(r_array, N_eq_full_alike_array)
-        Neq_pbh_bound_alike_integrated = calc.integrate_gauss_legendre(r_array, Neq_pbh_bound_alike_array)
-        # N_eq_full_stars_integrated = np.sum(N_eq_full_stars_array)
-        # Neq_pbh_bound_stars_integrated = np.sum(Neq_pbh_bound_stars_array)
-        # N_eq_full_alike_integrated = np.sum(N_eq_full_alike_array)
-        # Neq_pbh_bound_alike_integrated = np.sum(Neq_pbh_bound_alike_array)
-
-        integrated_results[i]['N_eq_full_stars_integrated'] = N_eq_full_stars_integrated
-        integrated_results[i]['Neq_pbh_bound_stars_integrated'] = Neq_pbh_bound_stars_integrated
-        integrated_results[i]['N_eq_full_alike_integrated'] = N_eq_full_alike_integrated
-        integrated_results[i]['Neq_pbh_bound_alike_integrated'] = Neq_pbh_bound_alike_integrated
+    integrated_results = _integrate_radial_neq(
+        all_results, r_array, len(a_list), lambda values: calc.integrate_gauss_legendre(r_array, values)
+    )
 
 
     # Save the dictionary as a dataframe 
     if save:
-        import pickle
-
         data = {'all_results': all_results, 'integrated_results': integrated_results}
-        with open('integrated_neq_results.pkl', 'wb') as f:
-            pickle.dump(data, f)
+        write_pickle('integrated_neq_results.pkl', data)
 
     return all_results, integrated_results
 
-def get_shell_sum_Neq_and_params(analysis, r_edges, M_star=1.0, fraction=1.0, save=False):
+def get_shell_sum_Neq_and_params(analysis, r_edges, M_star=1.0, fraction=1.0, save=False):  # [kpc] r_edges, [M_sun] M_star
     
     """Calculate integrated N_eq for a range of radii and return a dictionary of results.
     
@@ -397,37 +397,17 @@ def get_shell_sum_Neq_and_params(analysis, r_edges, M_star=1.0, fraction=1.0, sa
         A dictionary containing the integrated N_eq values and corresponding parameters for each radius.
     """
     all_results = {}
-    r_edges = np.asarray(r_edges)
+    r_edges = np.asarray(r_edges)  # [kpc]
 
-    r_centers = 0.5 * (r_edges[:-1] + r_edges[1:])
-    dr_array = np.diff(r_edges)
+    r_centers = bin_centers_from_edges(r_edges)  # [kpc]
+    dr_array = np.diff(r_edges)  # [kpc]
 
-    for i, r_mid in enumerate(r_centers):
+    for i, r_mid in enumerate(r_centers):  # [kpc]
         r_dict = {}
-        r_in = r_edges[i]
-        r_out = r_edges[i + 1]
-        dr_i = dr_array[i]
-        a_list = []
-        
-        if isinstance(analysis, tuple):
-            for a1, a2 in zip(analysis[0], analysis[1]):
-                combined = a1.merged_copy_for_error_analysis(a2)
-                combined.update_results_dictionary(r_mid)
-                a_list.append(combined)
-        else:
-            # Create fresh list for each radius to avoid accumulation
-            a_list = list(analysis) if not isinstance(analysis, list) else analysis.copy()
-            for a in a_list:
-                a.set_bootstrap(False)
-                a.update_results_dictionary(r_mid)
+        dr_i = dr_array[i]  # [kpc]
+        a_list = _update_analyses_at_radius(analysis, r_mid, disable_bootstrap=True)
 
-        N_eq_full = []
-        Neq_pbh_bound = []
-        n_pbh_density = []
-        for a in a_list:
-            N_eq_full.append(a.results_dictionary['total_pbh_neq_n']['Neq_pbh_f_full'])
-            Neq_pbh_bound.append(a.results_dictionary['total_pbh_neq_n']['Neq_pbh_f_bound'])
-            n_pbh_density.append(a.results_dictionary['total_pbh_neq_n']['number_density_in_range_kpc3'])
+        N_eq_full, Neq_pbh_bound, n_pbh_density = _radial_neq_values(a_list, include_density=True)  # [kpc^-3] density
 
         # torus_volume_at_r = 2 * np.pi * r * np.pi * dr**2  # Volume of the cylindrical shell at radius r
         N_stars_at_r = calc.star_number_at_r(r_mid, dr_i, M_star=M_star)
@@ -451,43 +431,13 @@ def get_shell_sum_Neq_and_params(analysis, r_edges, M_star=1.0, fraction=1.0, sa
 
         all_results[r_mid] = r_dict
     
-    integrated_results = {}
-    # Now integrate N_eq over radius
-    # Instead of looping through all_results multiple times:
-    # Pre-extract the arrays you need
-    for i in range(len(a_list)):
-        integrated_results[i] = {}
-        N_stars_total_array = np.array([all_results[r]['N_stars_at_r'] for r in r_centers])
-        N_eq_full_stars_array = np.array([all_results[r]['N_eq_full_stars'][i] for r in r_centers])
-        Neq_pbh_bound_stars_array = np.array([all_results[r]['N_eq_pbh_bound_stars'][i] for r in r_centers])
-        N_eq_full_alike_array = np.array([all_results[r]['N_eq_full_alike'][i] for r in r_centers])
-        Neq_pbh_bound_alike_array = np.array([all_results[r]['N_eq_pbh_bound_alike'][i] for r in r_centers])
-
-        # Then integrate once
-        # N_eq_full_stars_integrated = calc.integrate_gauss_legendre(r_array, N_eq_full_stars_array)
-        # Neq_pbh_bound_stars_integrated = calc.integrate_gauss_legendre(r_array, Neq_pbh_bound_stars_array)
-        # N_eq_full_alike_integrated = calc.integrate_gauss_legendre(r_array, N_eq_full_alike_array)
-        # Neq_pbh_bound_alike_integrated = calc.integrate_gauss_legendre(r_array, Neq_pbh_bound_alike_array)
-        N_eq_full_stars_integrated = np.sum(N_eq_full_stars_array)
-        Neq_pbh_bound_stars_integrated = np.sum(Neq_pbh_bound_stars_array)
-        N_eq_full_alike_integrated = np.sum(N_eq_full_alike_array)
-        Neq_pbh_bound_alike_integrated = np.sum(Neq_pbh_bound_alike_array)
-        N_stars_total_integrated = np.sum(N_stars_total_array)
-
-        integrated_results[i]['N_eq_full_stars_integrated'] = N_eq_full_stars_integrated
-        integrated_results[i]['Neq_pbh_bound_stars_integrated'] = Neq_pbh_bound_stars_integrated
-        integrated_results[i]['N_eq_full_alike_integrated'] = N_eq_full_alike_integrated
-        integrated_results[i]['Neq_pbh_bound_alike_integrated'] = Neq_pbh_bound_alike_integrated
-        integrated_results[i]['N_stars_total_integrated'] =  N_stars_total_integrated
+    integrated_results = _integrate_radial_neq(all_results, r_centers, len(a_list), np.sum, include_stars=True)
 
 
     # Save the dictionary as a dataframe 
     if save:
-        import pickle
-
         data = {'all_results': all_results, 'integrated_results': integrated_results}
-        with open('integrated_neq_results.pkl', 'wb') as f:
-            pickle.dump(data, f)
+        write_pickle('integrated_neq_results.pkl', data)
 
     return all_results, integrated_results
 
@@ -519,7 +469,7 @@ def _format_pm(value, error, decimals=1, scientific=False):
         if value == 0:
             return rf"${0:.{decimals}f} \pm {error:.{decimals}f}$"
 
-        exponent = int(np.floor(np.log10(abs(value))))
+        exponent = decimal_exponent(value)
         scale = 10.0 ** exponent
 
         v_scaled = value / scale
@@ -578,7 +528,7 @@ def create_r_k_table(
         raise ValueError("analyses_by_r cannot be empty.")
 
     if table_metrics is None:
-        TABLE_METRICS = [
+        table_metrics = [
         {
             "label": r"$R_{\mathrm{cap},k}$ [Myr$^{-1}$]",
             "value_path": ("total_occurrences_gl", "capture_rate_gl"),
